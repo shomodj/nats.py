@@ -467,7 +467,6 @@ async def test_delete_consumer_via_jetstream(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skip(reason="FIXME")
 async def test_consumer_names_via_jetstream(jetstream: JetStream):
     """Test listing consumer names directly via JetStream."""
     # Create a stream and multiple consumers

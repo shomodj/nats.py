@@ -143,10 +143,15 @@ class Client:
             response_type=ConsumerListResponse,
         )
 
-    async def consumer_names(self, stream_name: str) -> ConsumerNamesResponse:
+    async def consumer_names(self, stream_name: str, offset: int | None = None) -> ConsumerNamesResponse:
         """Get a list of all consumer names in a stream."""
+        request = {}
+        if offset is not None:
+            request["offset"] = offset
+
         return await self.request_json(
             f"{self._prefix}.CONSUMER.NAMES.{stream_name}",
+            request if request else None,
             response_type=ConsumerNamesResponse,
         )
 

@@ -391,7 +391,7 @@ class JetStream:
         total = None
 
         while True:
-            response = await self._api.consumer_list(
+            response = await self._api.consumer_names(
                 stream_name, offset=offset
             )
             consumers = response.get("consumers", [])
