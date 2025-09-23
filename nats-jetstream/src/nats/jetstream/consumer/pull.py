@@ -3,9 +3,21 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    overload,
+)
 
-from nats.jetstream.consumer import Consumer, ConsumerInfo, MessageBatch, MessageStream
+from nats.jetstream.consumer import (
+    Consumer,
+    ConsumerInfo,
+    MessageBatch,
+    MessageStream,
+)
 from nats.jetstream.message import Message
 from nats.jetstream.util import new_inbox
 

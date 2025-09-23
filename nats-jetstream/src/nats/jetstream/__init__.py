@@ -7,11 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, AsyncIterator
 
-from nats.jetstream.consumer import (
-    Consumer,
-    ConsumerInfo,
+from nats.jetstream.consumer import Consumer, ConsumerInfo
+from nats.jetstream.stream import (
+    Stream,
+    StreamInfo,
+    StreamMessage,
+    StreamState,
 )
-from nats.jetstream.stream import Stream, StreamInfo, StreamMessage, StreamState
 
 from .api.client import Client as ApiClient
 

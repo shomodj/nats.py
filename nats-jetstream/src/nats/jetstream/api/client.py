@@ -22,6 +22,7 @@ from .types import (
     ConsumerInfoResponse,
     ConsumerListResponse,
     ConsumerNamesResponse,
+    Error as ApiError,
     ErrorResponse,
     StreamCreateRequest,
     StreamCreateResponse,
@@ -39,9 +40,6 @@ from .types import (
     StreamPurgeResponse,
     StreamUpdateRequest,
     StreamUpdateResponse,
-)
-from .types import (
-    Error as ApiError,
 )
 
 if TYPE_CHECKING:
