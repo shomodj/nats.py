@@ -413,7 +413,7 @@ class JetStream:
             # Increment offset
             offset += len(consumers)
 
-    async def consumers_info(self,
+    async def list_consumers(self,
                              stream_name: str) -> AsyncIterator[ConsumerInfo]:
         """Get an async iterator over all consumer info objects for a stream.
 
@@ -427,7 +427,7 @@ class JetStream:
         total = None
 
         while True:
-            response = await self._api.consumer_names(
+            response = await self._api.consumer_list(
                 stream_name, offset=offset
             )
             consumers = response.get("consumers", [])
@@ -435,9 +435,8 @@ class JetStream:
             if consumers is None:
                 consumers = []
 
-            for name in consumers:
-                info = await self._api.consumer_info(stream_name, name)
-                yield ConsumerInfo.from_response(info)
+            for consumer in consumers:
+                yield ConsumerInfo.from_response(consumer)
 
             # Update total if not set
             if total is None:

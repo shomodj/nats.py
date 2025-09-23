@@ -338,6 +338,7 @@ async def test_create_stream_with_workqueue_retention(jetstream: JetStream):
         subjects=["FOO.*"],
         retention="workqueue",  # Messages are removed after being consumed
     )
+    assert stream.info is not None
     assert stream.info.config.retention == "workqueue"
 
 
@@ -486,8 +487,8 @@ async def test_consumer_names_via_jetstream(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skip(reason="FIXME")
-async def test_consumers_info_via_jetstream(jetstream: JetStream):
+@pytest.mark.asyncio
+async def test_list_consumers_via_jetstream(jetstream: JetStream):
     """Test getting info for all consumers directly via JetStream."""
     # Create a stream and multiple consumers
     await jetstream.create_stream(name="test_stream", subjects=["FOO.*"])
@@ -499,7 +500,7 @@ async def test_consumers_info_via_jetstream(jetstream: JetStream):
     )
 
     # Get info for all consumers via JetStream
-    consumers_info = await jetstream.consumers_info("test_stream")
+    consumers_info = [c async for c in jetstream.list_consumers("test_stream")]
 
     assert len(consumers_info) == 2
     consumer_names = {info.name for info in consumers_info}
