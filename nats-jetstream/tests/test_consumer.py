@@ -954,7 +954,9 @@ async def test_consumer_consume_with_max_bytes_and_max_messages(
     async def message_handler(msg):
         received.append((msg.subject(), len(msg.data())))
         await msg.ack()
-        print(f"Received message {len(received)}: {msg.subject()}, {len(msg.data())} bytes")
+        print(
+            f"Received message {len(received)}: {msg.subject()}, {len(msg.data())} bytes"
+        )
         if len(received) >= 1:  # Signal when we get at least 1 message
             receive_event.set()
 
@@ -975,12 +977,18 @@ async def test_consumer_consume_with_max_bytes_and_max_messages(
         await asyncio.sleep(0.5)
 
         # Should have received some messages limited by byte constraint
-        assert len(received) >= 1, f"Expected at least 1 message, got {len(received)}"
-        assert len(received) <= 10, f"Shouldn't exceed max_messages (10), got {len(received)}"
+        assert len(
+            received
+        ) >= 1, f"Expected at least 1 message, got {len(received)}"
+        assert len(
+            received
+        ) <= 10, f"Shouldn't exceed max_messages (10), got {len(received)}"
 
         # With 600 byte limit and our message sizes, we should get at most 2 messages
         # (1 large at 500 bytes + 1 small at 5 bytes = 505 bytes)
-        assert len(received) <= 2, f"With 600 byte limit, expected at most 2 messages, got {len(received)}"
+        assert len(
+            received
+        ) <= 2, f"With 600 byte limit, expected at most 2 messages, got {len(received)}"
 
     finally:
         await message_stream.stop()
