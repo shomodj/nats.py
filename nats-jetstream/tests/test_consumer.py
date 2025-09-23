@@ -540,7 +540,6 @@ async def test_consumer_messages_as_iterator(jetstream: JetStream):
             await message_stream.stop()
 
 
-@pytest.mark.skip(reason="FIXME")
 @pytest.mark.asyncio
 async def test_consumer_delete_during_consume(jetstream: JetStream):
     """Test deleting a consumer while consuming messages."""
@@ -595,56 +594,6 @@ async def test_consumer_delete_during_consume(jetstream: JetStream):
 
     # Clean up
     await message_stream.stop()
-
-
-@pytest.mark.skip("Heartbeat functionality removed for layered approach")
-@pytest.mark.asyncio
-async def test_consumer_consume_with_heartbeat(jetstream: JetStream):
-    """Test message consumption with explicit heartbeat handling."""
-    # Create a stream
-    stream = await jetstream.create_stream(
-        name="test_consume_hb", subjects=["CONSUMEHB.*"]
-    )
-
-    # Create a pull consumer
-    consumer = await stream.create_consumer(
-        name="consume_hb_consumer",
-        durable_name="consume_hb_consumer",
-        filter_subject="CONSUMEHB.*",
-        deliver_policy="all",
-    )
-
-    # Start consuming with a very short heartbeat interval to ensure we get heartbeats quickly
-    message_stream = await consumer.consume(
-        callback=message_handler,  # Callback is required for consume
-        max_messages=10,
-        max_wait=1.0,
-        heartbeat=0.02,  # Even shorter heartbeat interval (20ms)
-    )
-
-    # Only focus on detecting heartbeats, not processing messages in this test
-    try:
-        # Wait for heartbeats with multiple checks
-        heartbeat_detected = False
-
-        # Try for up to 5 seconds with 25 checks (200ms intervals)
-        for i in range(25):
-            await asyncio.sleep(0.2)
-            if message_stream.last_heartbeat is not None:
-                heartbeat_detected = True
-                break
-            else:
-                pass
-
-        # Verify heartbeats were received - if not, print diagnostic info
-        if not heartbeat_detected:
-            pass
-
-        assert heartbeat_detected, "No heartbeats were received"
-
-    finally:
-        # Clean up
-        await message_stream.stop()
 
 
 @pytest.mark.asyncio
