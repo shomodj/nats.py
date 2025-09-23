@@ -459,20 +459,35 @@ class Stream:
         """
         return await self._get_message(last_by_subject=subject)
 
-    async def delete_message(
-        self, sequence: int, *, secure: bool = False
-    ) -> None:
-        """Delete a message.
+    async def delete_message(self, sequence: int) -> None:
+        """Delete a message from the stream.
+
+        This removes the message from the stream without secure erasure.
+        For secure deletion that overwrites data, use secure_delete_message().
 
         Args:
             sequence: The sequence number of the message to delete
-            secure: Whether to securely delete the message
         """
         api = getattr(self._jetstream, "_api", None)
         if api is None:
             raise RuntimeError("JetStream does not have an API client")
 
-        await api.stream_msg_delete(self._name, seq=sequence, secure=secure)
+        await api.stream_msg_delete(self._name, seq=sequence, no_erase=True)
+
+    async def secure_delete_message(self, sequence: int) -> None:
+        """Securely delete a message from the stream.
+
+        This removes the message and overwrites its data with random data
+        for secure erasure. This is slower than regular deletion.
+
+        Args:
+            sequence: The sequence number of the message to delete
+        """
+        api = getattr(self._jetstream, "_api", None)
+        if api is None:
+            raise RuntimeError("JetStream does not have an API client")
+
+        await api.stream_msg_delete(self._name, seq=sequence, no_erase=False)
 
     async def upsert_consumer(
         self,

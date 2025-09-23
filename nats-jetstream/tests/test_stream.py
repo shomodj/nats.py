@@ -335,6 +335,22 @@ async def test_delete_message(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
+async def test_secure_delete_message(jetstream: JetStream):
+    """Test securely deleting a message."""
+    stream = await jetstream.create_stream(name="test", subjects=["FOO.*"])
+
+    # Publish a message
+    await jetstream.publish("FOO.A", b"sensitive data")
+
+    # Securely delete the message (overwrites data)
+    await stream.secure_delete_message(1)
+
+    # Message should be gone
+    with pytest.raises(Exception):  # TODO: Define specific error type
+        await stream.get_message(1)
+
+
+@pytest.mark.asyncio
 async def test_stream_initial_state(jetstream: JetStream):
     """Test initial stream state after creation."""
     stream = await jetstream.create_stream(name="test", subjects=["FOO.*"])
