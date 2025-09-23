@@ -27,6 +27,19 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class LostStreamData:
+    msgs: list[int] | None = None
+    bytes: int | None = None
+
+    @classmethod
+    def from_response(cls, data: api.LostStreamData) -> LostStreamData:
+        return cls(
+            msgs=data.get("msgs"),
+            bytes=data.get("bytes"),
+        )
+
+
+@dataclass
 class StreamState:
     messages: int
     bytes: int
@@ -35,7 +48,7 @@ class StreamState:
     consumer_count: int
     deleted: list[int] | None = None
     num_deleted: int | None = None
-    lost: dict[str, Any] | None = None
+    lost: LostStreamData | None = None
     subjects: dict[str, int] | None = None
 
     @classmethod
@@ -48,7 +61,7 @@ class StreamState:
             consumer_count=data["consumer_count"],
             deleted=data.get("deleted"),
             num_deleted=data.get("num_deleted"),
-            lost=data.get("lost"),
+            lost=LostStreamData.from_response(data["lost"]) if data.get("lost") else None,
             subjects=data.get("subjects"),
         )
 

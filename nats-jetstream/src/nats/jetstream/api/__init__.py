@@ -16,6 +16,7 @@ from .types import (
     StreamState,
     SubjectTransform,
     Tier,
+    LostStreamData,
 )
 
 __all__ = [
@@ -35,4 +36,5 @@ __all__ = [
     "SubjectTransform",
     "ConsumerInfo",
     "ConsumerConfig",
+    "LostStreamData"
 ]
