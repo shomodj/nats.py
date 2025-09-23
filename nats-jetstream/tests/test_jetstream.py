@@ -486,7 +486,6 @@ async def test_consumer_names_via_jetstream(jetstream: JetStream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_list_consumers_via_jetstream(jetstream: JetStream):
     """Test getting info for all consumers directly via JetStream."""
     # Create a stream and multiple consumers
