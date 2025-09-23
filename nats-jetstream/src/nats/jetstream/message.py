@@ -14,7 +14,6 @@ from .util import new_inbox
 if TYPE_CHECKING:
     from . import JetStream
 
-
 __all__ = [
     "Headers",
     "Message",
@@ -64,7 +63,8 @@ class Metadata:
         $JS.ACK.<stream>.<consumer>.<delivered>.<stream sequence>.<consumer sequence>.<timestamp>.<pending>
         """
         metadata = reply_subject.split(".")
-        if len(metadata) >= 8 and metadata[0] == "$JS" and metadata[1] == "ACK":
+        if len(metadata
+               ) >= 8 and metadata[0] == "$JS" and metadata[1] == "ACK":
             stream = metadata[2]
             consumer = metadata[3]
             delivered = int(metadata[4])
@@ -72,10 +72,14 @@ class Metadata:
             consumer_seq = int(metadata[6])
 
             return cls(
-                sequence=SequencePair(consumer=consumer_seq, stream=stream_seq),
+                sequence=SequencePair(
+                    consumer=consumer_seq, stream=stream_seq
+                ),
                 num_delivered=delivered,
                 num_pending=int(metadata[8]) if len(metadata) > 8 else 0,
-                timestamp=datetime.fromtimestamp(int(metadata[7]) / 1e9, tz=timezone.utc),
+                timestamp=datetime.fromtimestamp(
+                    int(metadata[7]) / 1e9, tz=timezone.utc
+                ),
                 stream=stream,
                 consumer=consumer,
             )
@@ -163,7 +167,9 @@ class Message:
         if not self._reply_to:
             raise ValueError("Cannot acknowledge message without reply_to")
         if not self._jetstream:
-            raise ValueError("Cannot acknowledge message without JetStream reference")
+            raise ValueError(
+                "Cannot acknowledge message without JetStream reference"
+            )
 
         await self._jetstream.client.publish(self._reply_to, b"")
 
@@ -183,7 +189,9 @@ class Message:
         if not self._reply_to:
             raise ValueError("Cannot acknowledge message without reply_to")
         if not self._jetstream:
-            raise ValueError("Cannot acknowledge message without JetStream reference")
+            raise ValueError(
+                "Cannot acknowledge message without JetStream reference"
+            )
 
         client = self._jetstream.client
         inbox = new_inbox()
@@ -243,9 +251,13 @@ class Message:
             ValueError: If reply_to or jetstream reference is missing.
         """
         if not self._reply_to:
-            raise ValueError("Cannot send in-progress for message without reply_to")
+            raise ValueError(
+                "Cannot send in-progress for message without reply_to"
+            )
         if not self._jetstream:
-            raise ValueError("Cannot send in-progress for message without JetStream reference")
+            raise ValueError(
+                "Cannot send in-progress for message without JetStream reference"
+            )
 
         await self._jetstream.client.publish(self._reply_to, b"+WPI")
 
@@ -261,7 +273,9 @@ class Message:
         if not self._reply_to:
             raise ValueError("Cannot terminate message without reply_to")
         if not self._jetstream:
-            raise ValueError("Cannot terminate message without JetStream reference")
+            raise ValueError(
+                "Cannot terminate message without JetStream reference"
+            )
 
         await self._jetstream.client.publish(self._reply_to, b"+TERM")
 
@@ -284,7 +298,9 @@ class Message:
         if not self._reply_to:
             raise ValueError("Cannot terminate message without reply_to")
         if not self._jetstream:
-            raise ValueError("Cannot terminate message without JetStream reference")
+            raise ValueError(
+                "Cannot terminate message without JetStream reference"
+            )
 
         payload = f"+TERM {reason}".encode()
         await self._jetstream.client.publish(self._reply_to, payload)

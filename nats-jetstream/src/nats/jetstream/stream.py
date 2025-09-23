@@ -63,7 +63,8 @@ class StreamConfig:
     max_consumers: int = -1  # Maximum number of consumers (-1 for unlimited)
     max_msgs: int = -1  # Maximum number of messages (-1 for unlimited)
     num_replicas: int = 1  # Number of replicas to keep for each message
-    retention: Literal["limits", "interest", "workqueue"] = "limits"  # How messages are retained
+    retention: Literal["limits", "interest",
+                       "workqueue"] = "limits"  # How messages are retained
     storage: Literal["file", "memory"] = "file"  # Storage backend to use
 
     allow_direct: bool | None = None  # Allow direct access to get messages
@@ -135,7 +136,9 @@ class StreamManager(Protocol):
         """
         ...
 
-    async def list_streams(self, subject: str | None = None) -> AsyncIterator[StreamInfo]:
+    async def list_streams(self,
+                           subject: str | None = None
+                           ) -> AsyncIterator[StreamInfo]:
         """Get an async iterator over all streams.
 
         Args:
@@ -194,7 +197,12 @@ class StreamMessage:
 class Stream:
     """A JetStream stream."""
 
-    def __init__(self, jetstream: JetStream, name: str, info: StreamInfo | None = None) -> None:
+    def __init__(
+        self,
+        jetstream: JetStream,
+        name: str,
+        info: StreamInfo | None = None
+    ) -> None:
         self._jetstream = jetstream
         self._name = name
         self._info = info
@@ -257,7 +265,12 @@ class Stream:
         # Send purge request
         await api.stream_purge(self._name, **request)
 
-    async def _get_message(self, *, sequence: int | None = None, last_by_subject: str | None = None) -> StreamMessage:
+    async def _get_message(
+        self,
+        *,
+        sequence: int | None = None,
+        last_by_subject: str | None = None
+    ) -> StreamMessage:
         """Internal helper to get a message either by sequence or last by subject.
 
         Args:
@@ -280,11 +293,15 @@ class Stream:
             if sequence is not None:
                 response = await api._client.request(
                     f"$JS.API.DIRECT.GET.{self._name}",
-                    json.dumps({"seq": sequence}).encode(),
+                    json.dumps({
+                        "seq": sequence
+                    }).encode(),
                 )
             else:
                 # Must be last by subject
-                response = await api._client.request(f"$JS.API.DIRECT.GET.{self._name}.{last_by_subject}", b"")
+                response = await api._client.request(
+                    f"$JS.API.DIRECT.GET.{self._name}.{last_by_subject}", b""
+                )
 
             # Direct get returns raw message with headers
             if not hasattr(response, "headers") or not response.headers:
@@ -300,19 +317,27 @@ class Stream:
             # Parse required headers
             stream = response.headers.get("Nats-Stream")
             if not stream:
-                raise RuntimeError("Direct get response missing Nats-Stream header")
+                raise RuntimeError(
+                    "Direct get response missing Nats-Stream header"
+                )
 
             subject = response.headers.get("Nats-Subject")
             if not subject:
-                raise RuntimeError("Direct get response missing Nats-Subject header")
+                raise RuntimeError(
+                    "Direct get response missing Nats-Subject header"
+                )
 
             sequence = response.headers.get("Nats-Sequence")
             if not sequence:
-                raise RuntimeError("Direct get response missing Nats-Sequence header")
+                raise RuntimeError(
+                    "Direct get response missing Nats-Sequence header"
+                )
 
             timestamp = response.headers.get("Nats-Time-Stamp")
             if not timestamp:
-                raise RuntimeError("Direct get response missing Nats-Time-Stamp header")
+                raise RuntimeError(
+                    "Direct get response missing Nats-Time-Stamp header"
+                )
 
             # Convert list values to single values for all headers
             headers = {}
@@ -324,10 +349,10 @@ class Stream:
 
             # Remove metadata headers
             for key in [
-                "Nats-Stream",
-                "Nats-Subject",
-                "Nats-Sequence",
-                "Nats-Time-Stamp",
+                    "Nats-Stream",
+                    "Nats-Subject",
+                    "Nats-Sequence",
+                    "Nats-Time-Stamp",
             ]:
                 headers.pop(key, None)
 
@@ -337,9 +362,13 @@ class Stream:
 
             return StreamMessage(
                 subject=subject[0] if isinstance(subject, list) else subject,
-                sequence=int(sequence[0] if isinstance(sequence, list) else sequence),
+                sequence=int(
+                    sequence[0] if isinstance(sequence, list) else sequence
+                ),
                 data=response.data,
-                time=datetime.fromisoformat(timestamp[0] if isinstance(timestamp, list) else timestamp),
+                time=datetime.fromisoformat(
+                    timestamp[0] if isinstance(timestamp, list) else timestamp
+                ),
                 headers=headers,
             )
         else:
@@ -356,7 +385,9 @@ class Stream:
             #   },
             #   "type": "io.nats.jetstream.api.v1.stream_msg_get_response"
             # }
-            response = await api.stream_msg_get(self._name, seq=sequence, last_by_subj=last_by_subject)
+            response = await api.stream_msg_get(
+                self._name, seq=sequence, last_by_subj=last_by_subject
+            )
             message = response["message"]
 
         # Decode base64 data if present
@@ -392,7 +423,9 @@ class Stream:
             subject=message["subject"],
             sequence=message["seq"],
             data=data,
-            time=datetime.fromisoformat(message["time"].replace("Z", "+00:00")),
+            time=datetime.fromisoformat(
+                message["time"].replace("Z", "+00:00")
+            ),
             headers=headers,
         )
 
@@ -410,7 +443,9 @@ class Stream:
         """
         return await self._get_message(sequence=sequence)
 
-    async def get_last_message_for_subject(self, subject: str) -> StreamMessage:
+    async def get_last_message_for_subject(
+        self, subject: str
+    ) -> StreamMessage:
         """Get the last message for a subject.
 
         If the stream has allow_direct=true configured, this will use direct message access.
@@ -424,7 +459,9 @@ class Stream:
         """
         return await self._get_message(last_by_subject=subject)
 
-    async def delete_message(self, sequence: int, *, secure: bool = False) -> None:
+    async def delete_message(
+        self, sequence: int, *, secure: bool = False
+    ) -> None:
         """Delete a message.
 
         Args:
@@ -437,7 +474,11 @@ class Stream:
 
         await api.stream_msg_delete(self._name, seq=sequence, secure=secure)
 
-    async def upsert_consumer(self, action: str = CONSUMER_ACTION_CREATE_OR_UPDATE, **config) -> Consumer:
+    async def upsert_consumer(
+        self,
+        action: str = CONSUMER_ACTION_CREATE_OR_UPDATE,
+        **config
+    ) -> Consumer:
         """Upsert a consumer for this stream, mirroring Go's upsertConsumer logic.
 
         Args:
@@ -496,7 +537,11 @@ class Stream:
             raise RuntimeError("JetStream does not have an API client")
 
         # Delegate to upsert_consumer with "create" action
-        return await self.upsert_consumer(action=CONSUMER_ACTION_CREATE, **{**config, "name": name})
+        return await self.upsert_consumer(
+            action=CONSUMER_ACTION_CREATE, **{
+                **config, "name": name
+            }
+        )
 
     async def get_consumer_info(self, consumer_name: str) -> ConsumerInfo:
         """Get consumer info."""
@@ -542,4 +587,6 @@ class Stream:
         Returns:
             The updated consumer
         """
-        return await self.upsert_consumer(action=CONSUMER_ACTION_UPDATE, name=consumer_name, **config)
+        return await self.upsert_consumer(
+            action=CONSUMER_ACTION_UPDATE, name=consumer_name, **config
+        )

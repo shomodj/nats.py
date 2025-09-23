@@ -29,7 +29,9 @@ async def main():
     s = await js.create_stream(name="TEST_STREAM", subjects=["FOO.*"])
 
     cons = await s.upsert_consumer(
-        name="TestConsumerListener", durable_name="TestConsumerListener", ack_policy="explicit"
+        name="TestConsumerListener",
+        durable_name="TestConsumerListener",
+        ack_policy="explicit"
     )
 
     publish_task = asyncio.create_task(endless_publish(nc, js))

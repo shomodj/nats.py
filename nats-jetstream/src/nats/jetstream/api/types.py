@@ -615,7 +615,8 @@ class ConsumerInfoResponse_ErrorResponse(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.consumer_info_response"]
 
 
-ConsumerInfoResponse = Union[ConsumerInfoResponse_ConsumerInfo, ConsumerInfoResponse_ErrorResponse]
+ConsumerInfoResponse = Union[ConsumerInfoResponse_ConsumerInfo,
+                             ConsumerInfoResponse_ErrorResponse]
 
 
 class StreamPurgeResponse_ErrorResponse(TypedDict):
@@ -637,7 +638,8 @@ class StreamPurgeResponse_Variant1(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_purge_response"]
 
 
-StreamPurgeResponse = Union[StreamPurgeResponse_ErrorResponse, StreamPurgeResponse_Variant1]
+StreamPurgeResponse = Union[StreamPurgeResponse_ErrorResponse,
+                            StreamPurgeResponse_Variant1]
 
 
 class ConsumerUnpinRequest(TypedDict):
@@ -663,7 +665,8 @@ class ConsumerDeleteResponse_Variant1(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.consumer_delete_response"]
 
 
-ConsumerDeleteResponse = Union[ConsumerDeleteResponse_ErrorResponse, ConsumerDeleteResponse_Variant1]
+ConsumerDeleteResponse = Union[ConsumerDeleteResponse_ErrorResponse,
+                               ConsumerDeleteResponse_Variant1]
 
 
 class ConsumerGetnextRequest(TypedDict):
@@ -835,7 +838,8 @@ class StreamCreateResponse_ErrorResponse(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_create_response"]
 
 
-StreamCreateResponse = Union[StreamCreateResponse_StreamInfo, StreamCreateResponse_ErrorResponse]
+StreamCreateResponse = Union[StreamCreateResponse_StreamInfo,
+                             StreamCreateResponse_ErrorResponse]
 
 
 class ConsumerListRequest(TypedDict):
@@ -862,8 +866,8 @@ class StreamTemplateCreateResponse_ErrorResponse(TypedDict):
 
 
 StreamTemplateCreateResponse = Union[
-    StreamTemplateCreateResponse_StreamTemplateInfo, StreamTemplateCreateResponse_ErrorResponse
-]
+    StreamTemplateCreateResponse_StreamTemplateInfo,
+    StreamTemplateCreateResponse_ErrorResponse]
 
 
 class MetaLeaderStepdownResponse_ErrorResponse(TypedDict):
@@ -871,7 +875,8 @@ class MetaLeaderStepdownResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_leader_stepdown_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.meta_leader_stepdown_response"]]
 
 
 class MetaLeaderStepdownResponse_Variant1(TypedDict):
@@ -880,10 +885,12 @@ class MetaLeaderStepdownResponse_Variant1(TypedDict):
     success: bool
     """If the leader successfully stood down"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_leader_stepdown_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.meta_leader_stepdown_response"]]
 
 
-MetaLeaderStepdownResponse = Union[MetaLeaderStepdownResponse_ErrorResponse, MetaLeaderStepdownResponse_Variant1]
+MetaLeaderStepdownResponse = Union[MetaLeaderStepdownResponse_ErrorResponse,
+                                   MetaLeaderStepdownResponse_Variant1]
 
 
 class MetaServerRemoveRequest(TypedDict):
@@ -1017,7 +1024,8 @@ class StreamSnapshotResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_snapshot_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_snapshot_response"]]
 
 
 class StreamSnapshotResponse_Variant1(TypedDict):
@@ -1027,10 +1035,12 @@ class StreamSnapshotResponse_Variant1(TypedDict):
 
     state: StreamState
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_snapshot_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_snapshot_response"]]
 
 
-StreamSnapshotResponse = Union[StreamSnapshotResponse_ErrorResponse, StreamSnapshotResponse_Variant1]
+StreamSnapshotResponse = Union[StreamSnapshotResponse_ErrorResponse,
+                               StreamSnapshotResponse_Variant1]
 
 
 class StreamRemovePeerResponse_ErrorResponse(TypedDict):
@@ -1038,7 +1048,8 @@ class StreamRemovePeerResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_remove_peer_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_remove_peer_response"]]
 
 
 class StreamRemovePeerResponse_Variant1(TypedDict):
@@ -1047,10 +1058,12 @@ class StreamRemovePeerResponse_Variant1(TypedDict):
     success: bool
     """If the peer was successfully removed"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_remove_peer_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_remove_peer_response"]]
 
 
-StreamRemovePeerResponse = Union[StreamRemovePeerResponse_ErrorResponse, StreamRemovePeerResponse_Variant1]
+StreamRemovePeerResponse = Union[StreamRemovePeerResponse_ErrorResponse,
+                                 StreamRemovePeerResponse_Variant1]
 
 
 class StreamMsgDeleteResponse_ErrorResponse(TypedDict):
@@ -1069,7 +1082,8 @@ class StreamMsgDeleteResponse_Variant1(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_msg_delete_response"]
 
 
-StreamMsgDeleteResponse = Union[StreamMsgDeleteResponse_ErrorResponse, StreamMsgDeleteResponse_Variant1]
+StreamMsgDeleteResponse = Union[StreamMsgDeleteResponse_ErrorResponse,
+                                StreamMsgDeleteResponse_Variant1]
 
 
 class StreamTemplateDeleteResponse_ErrorResponse(TypedDict):
@@ -1088,7 +1102,9 @@ class StreamTemplateDeleteResponse_Variant1(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_template_delete_response"]
 
 
-StreamTemplateDeleteResponse = Union[StreamTemplateDeleteResponse_ErrorResponse, StreamTemplateDeleteResponse_Variant1]
+StreamTemplateDeleteResponse = Union[
+    StreamTemplateDeleteResponse_ErrorResponse,
+    StreamTemplateDeleteResponse_Variant1]
 
 
 class StreamMsgDeleteRequest(TypedDict):
@@ -1117,7 +1133,8 @@ class StreamDeleteResponse_Variant1(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_delete_response"]
 
 
-StreamDeleteResponse = Union[StreamDeleteResponse_ErrorResponse, StreamDeleteResponse_Variant1]
+StreamDeleteResponse = Union[StreamDeleteResponse_ErrorResponse,
+                             StreamDeleteResponse_Variant1]
 
 
 class ConsumerPauseResponse_ErrorResponse(TypedDict):
@@ -1125,7 +1142,8 @@ class ConsumerPauseResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_pause_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.consumer_pause_response"]]
 
 
 class ConsumerPauseResponse_Variant1(TypedDict):
@@ -1140,10 +1158,12 @@ class ConsumerPauseResponse_Variant1(TypedDict):
     paused: NotRequired[bool]
     """Indicates if after parsing the pause_until property if the consumer was paused"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_pause_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.consumer_pause_response"]]
 
 
-ConsumerPauseResponse = Union[ConsumerPauseResponse_ErrorResponse, ConsumerPauseResponse_Variant1]
+ConsumerPauseResponse = Union[ConsumerPauseResponse_ErrorResponse,
+                              ConsumerPauseResponse_Variant1]
 
 
 class StreamTemplateNamesResponse(TypedDict):
@@ -1174,8 +1194,8 @@ class StreamTemplateInfoResponse_ErrorResponse(TypedDict):
 
 
 StreamTemplateInfoResponse = Union[
-    StreamTemplateInfoResponse_StreamTemplateInfo, StreamTemplateInfoResponse_ErrorResponse
-]
+    StreamTemplateInfoResponse_StreamTemplateInfo,
+    StreamTemplateInfoResponse_ErrorResponse]
 
 
 class StreamLeaderStepdownRequest(TypedDict):
@@ -1233,7 +1253,8 @@ class StreamInfoResponse_ErrorResponse(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_info_response"]
 
 
-StreamInfoResponse = Union[StreamInfoResponse_StreamInfo, StreamInfoResponse_ErrorResponse]
+StreamInfoResponse = Union[StreamInfoResponse_StreamInfo,
+                           StreamInfoResponse_ErrorResponse]
 
 
 class ConsumerCreateResponse_ConsumerInfo(TypedDict):
@@ -1296,7 +1317,8 @@ class ConsumerCreateResponse_ErrorResponse(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.consumer_create_response"]
 
 
-ConsumerCreateResponse = Union[ConsumerCreateResponse_ConsumerInfo, ConsumerCreateResponse_ErrorResponse]
+ConsumerCreateResponse = Union[ConsumerCreateResponse_ConsumerInfo,
+                               ConsumerCreateResponse_ErrorResponse]
 
 
 class StreamRemovePeerRequest(TypedDict):
@@ -1368,7 +1390,8 @@ class StreamRestoreResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_restore_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_restore_response"]]
 
 
 class StreamRestoreResponse_Variant1(TypedDict):
@@ -1377,10 +1400,12 @@ class StreamRestoreResponse_Variant1(TypedDict):
     deliver_subject: str
     """The Subject to send restore chunks to"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_restore_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_restore_response"]]
 
 
-StreamRestoreResponse = Union[StreamRestoreResponse_ErrorResponse, StreamRestoreResponse_Variant1]
+StreamRestoreResponse = Union[StreamRestoreResponse_ErrorResponse,
+                              StreamRestoreResponse_Variant1]
 
 
 class StreamListRequest(TypedDict):
@@ -1397,7 +1422,8 @@ class MetaServerRemoveResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_server_remove_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.meta_server_remove_response"]]
 
 
 class MetaServerRemoveResponse_Variant1(TypedDict):
@@ -1406,10 +1432,12 @@ class MetaServerRemoveResponse_Variant1(TypedDict):
     success: bool
     """If the peer was successfully removed"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.meta_server_remove_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.meta_server_remove_response"]]
 
 
-MetaServerRemoveResponse = Union[MetaServerRemoveResponse_ErrorResponse, MetaServerRemoveResponse_Variant1]
+MetaServerRemoveResponse = Union[MetaServerRemoveResponse_ErrorResponse,
+                                 MetaServerRemoveResponse_Variant1]
 
 
 class AccountInfoResponse_AccountInfo(TypedDict):
@@ -1447,7 +1475,8 @@ class AccountInfoResponse_ErrorResponse(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.account_info_response"]
 
 
-AccountInfoResponse = Union[AccountInfoResponse_AccountInfo, AccountInfoResponse_ErrorResponse]
+AccountInfoResponse = Union[AccountInfoResponse_AccountInfo,
+                            AccountInfoResponse_ErrorResponse]
 
 
 class PublishAck(TypedDict):
@@ -1473,7 +1502,8 @@ class AccountPurgeResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.account_purge_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.account_purge_response"]]
 
 
 class AccountPurgeResponse_Variant1(TypedDict):
@@ -1482,10 +1512,12 @@ class AccountPurgeResponse_Variant1(TypedDict):
     initiated: NotRequired[bool]
     """If the purge operation was successfully started"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.account_purge_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.account_purge_response"]]
 
 
-AccountPurgeResponse = Union[AccountPurgeResponse_ErrorResponse, AccountPurgeResponse_Variant1]
+AccountPurgeResponse = Union[AccountPurgeResponse_ErrorResponse,
+                             AccountPurgeResponse_Variant1]
 
 
 class StreamNamesResponse(TypedDict):
@@ -1532,7 +1564,8 @@ class StreamUpdateResponse_ErrorResponse(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_update_response"]
 
 
-StreamUpdateResponse = Union[StreamUpdateResponse_StreamInfo, StreamUpdateResponse_ErrorResponse]
+StreamUpdateResponse = Union[StreamUpdateResponse_StreamInfo,
+                             StreamUpdateResponse_ErrorResponse]
 
 
 class ConsumerLeaderStepdownResponse_ErrorResponse(TypedDict):
@@ -1540,7 +1573,8 @@ class ConsumerLeaderStepdownResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_leader_stepdown_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.consumer_leader_stepdown_response"]]
 
 
 class ConsumerLeaderStepdownResponse_Variant1(TypedDict):
@@ -1549,12 +1583,13 @@ class ConsumerLeaderStepdownResponse_Variant1(TypedDict):
     success: bool
     """If the leader successfully stood down"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.consumer_leader_stepdown_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.consumer_leader_stepdown_response"]]
 
 
 ConsumerLeaderStepdownResponse = Union[
-    ConsumerLeaderStepdownResponse_ErrorResponse, ConsumerLeaderStepdownResponse_Variant1
-]
+    ConsumerLeaderStepdownResponse_ErrorResponse,
+    ConsumerLeaderStepdownResponse_Variant1]
 
 
 class StreamNamesRequest(TypedDict):
@@ -1600,7 +1635,8 @@ class StreamLeaderStepdownResponse_ErrorResponse(TypedDict):
 
     error: Error
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_leader_stepdown_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_leader_stepdown_response"]]
 
 
 class StreamLeaderStepdownResponse_Variant1(TypedDict):
@@ -1609,10 +1645,13 @@ class StreamLeaderStepdownResponse_Variant1(TypedDict):
     success: bool
     """If the leader successfully stood down"""
 
-    type: NotRequired[Literal["io.nats.jetstream.api.v1.stream_leader_stepdown_response"]]
+    type: NotRequired[
+        Literal["io.nats.jetstream.api.v1.stream_leader_stepdown_response"]]
 
 
-StreamLeaderStepdownResponse = Union[StreamLeaderStepdownResponse_ErrorResponse, StreamLeaderStepdownResponse_Variant1]
+StreamLeaderStepdownResponse = Union[
+    StreamLeaderStepdownResponse_ErrorResponse,
+    StreamLeaderStepdownResponse_Variant1]
 
 
 class StreamMsgGetRequest(TypedDict):
@@ -1670,7 +1709,8 @@ class StreamMsgGetResponse_Variant1(TypedDict):
     type: Literal["io.nats.jetstream.api.v1.stream_msg_get_response"]
 
 
-StreamMsgGetResponse = Union[StreamMsgGetResponse_ErrorResponse, StreamMsgGetResponse_Variant1]
+StreamMsgGetResponse = Union[StreamMsgGetResponse_ErrorResponse,
+                             StreamMsgGetResponse_Variant1]
 
 
 class StreamTemplateCreateRequest(TypedDict):
