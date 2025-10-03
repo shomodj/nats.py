@@ -14,12 +14,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import datetime
 import logging
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 import nats.errors
 import nats.js.errors
@@ -35,11 +37,11 @@ MSG_ROLLUP_SUBJECT = "sub"
 
 logger = logging.getLogger(__name__)
 
-VALID_KEY_RE = re.compile(r'^[-/_=\.a-zA-Z0-9]+$')
+VALID_KEY_RE = re.compile(r"^[-/_=\.a-zA-Z0-9]+$")
 
 
 def _is_key_valid(key: str) -> bool:
-    if len(key) == 0 or key[0] == '.' or key[-1] == '.':
+    if len(key) == 0 or key[0] == "." or key[-1] == ".":
         return False
     return bool(VALID_KEY_RE.match(key))
 
@@ -50,7 +52,7 @@ class KeyValue:
 
     ::
 
-        import asyncio
+        import anyio
         import nats
 
         async def main():
@@ -69,7 +71,7 @@ class KeyValue:
             await nc.close()
 
         if __name__ == '__main__':
-            asyncio.run(main())
+            anyio.run(main)
 
     """
 
@@ -133,12 +135,7 @@ class KeyValue:
         self._js = js
         self._direct = direct
 
-    async def get(
-        self,
-        key: str,
-        revision: Optional[int] = None,
-        validate_keys: bool = True
-    ) -> Entry:
+    async def get(self, key: str, revision: Optional[int] = None, validate_keys: bool = True) -> Entry:
         """
         get returns the latest value for the key.
         """
@@ -174,9 +171,7 @@ class KeyValue:
 
         # Check whether the revision from the stream does not match the key.
         if subject != msg.subject:
-            raise nats.js.errors.KeyNotFoundError(
-                message=f"expected '{subject}', but got '{msg.subject}'"
-            )
+            raise nats.js.errors.KeyNotFoundError(message=f"expected '{subject}', but got '{msg.subject}'")
 
         entry = KeyValue.Entry(
             bucket=self._name,
@@ -196,9 +191,7 @@ class KeyValue:
 
         return entry
 
-    async def put(
-        self, key: str, value: bytes, validate_keys: bool = True
-    ) -> int:
+    async def put(self, key: str, value: bytes, validate_keys: bool = True) -> int:
         """
         put will place the new value for the key into the store
         and return the revision number.
@@ -209,9 +202,7 @@ class KeyValue:
         pa = await self._js.publish(f"{self._pre}{key}", value)
         return pa.seq
 
-    async def create(
-        self, key: str, value: bytes, validate_keys: bool = True
-    ) -> int:
+    async def create(self, key: str, value: bytes, validate_keys: bool = True) -> int:
         """
         create will add the key/value pair iff it does not exist.
         """
@@ -220,9 +211,7 @@ class KeyValue:
 
         pa = None
         try:
-            pa = await self.update(
-                key, value, last=0, validate_keys=validate_keys
-            )
+            pa = await self.update(key, value, last=0, validate_keys=validate_keys)
         except nats.js.errors.KeyWrongLastSequenceError as err:
             # In case of attempting to recreate an already deleted key,
             # the client would get a KeyWrongLastSequenceError.  When this happens,
@@ -242,22 +231,11 @@ class KeyValue:
                 # to recreate using the last revision.
                 raise err
             except nats.js.errors.KeyDeletedError as err:
-                pa = await self.update(
-                    key,
-                    value,
-                    last=err.entry.revision,
-                    validate_keys=validate_keys
-                )
+                pa = await self.update(key, value, last=err.entry.revision, validate_keys=validate_keys)
 
         return pa
 
-    async def update(
-        self,
-        key: str,
-        value: bytes,
-        last: Optional[int] = None,
-        validate_keys: bool = True
-    ) -> int:
+    async def update(self, key: str, value: bytes, last: Optional[int] = None, validate_keys: bool = True) -> int:
         """
         update will update the value if the latest revision matches.
         """
@@ -271,25 +249,16 @@ class KeyValue:
 
         pa = None
         try:
-            pa = await self._js.publish(
-                f"{self._pre}{key}", value, headers=hdrs
-            )
+            pa = await self._js.publish(f"{self._pre}{key}", value, headers=hdrs)
         except nats.js.errors.APIError as err:
             # Check for a BadRequest::KeyWrongLastSequenceError error code.
             if err.err_code == 10071:
-                raise nats.js.errors.KeyWrongLastSequenceError(
-                    description=err.description
-                )
+                raise nats.js.errors.KeyWrongLastSequenceError(description=err.description)
             else:
                 raise err
         return pa.seq
 
-    async def delete(
-        self,
-        key: str,
-        last: Optional[int] = None,
-        validate_keys: bool = True
-    ) -> bool:
+    async def delete(self, key: str, last: Optional[int] = None, validate_keys: bool = True) -> bool:
         """
         delete will place a delete marker and remove all previous revisions.
         """
@@ -330,14 +299,10 @@ class KeyValue:
         for entry in delete_markers:
             keep = 0
             subject = f"{self._pre}{entry.key}"
-            duration = datetime.datetime.now(
-                datetime.timezone.utc
-            ) - entry.created
+            duration = datetime.datetime.now(datetime.timezone.utc) - entry.created
             if olderthan > 0 and olderthan > duration.total_seconds():
                 keep = 1
-            await self._js.purge_stream(
-                self._stream, subject=subject, keep=keep
-            )
+            await self._js.purge_stream(self._stream, subject=subject, keep=keep)
         return True
 
     async def status(self) -> BucketStatus:
@@ -348,11 +313,12 @@ class KeyValue:
         return KeyValue.BucketStatus(stream_info=info, bucket=self._name)
 
     class KeyWatcher:
-
         def __init__(self, js):
             self._js = js
-            self._updates: asyncio.Queue[KeyValue.Entry
-                                         | None] = asyncio.Queue(maxsize=256)
+            # Create anyio memory object streams for updates
+            self._updates_send: MemoryObjectSendStream[KeyValue.Entry | None]
+            self._updates_receive: MemoryObjectReceiveStream[KeyValue.Entry | None]
+            self._updates_send, self._updates_receive = anyio.create_memory_object_stream(max_buffer_size=256)
             self._sub = None
             self._pending: Optional[int] = None
 
@@ -371,8 +337,9 @@ class KeyValue:
             updates fetches the next update from a watcher.
             """
             try:
-                return await asyncio.wait_for(self._updates.get(), timeout)
-            except asyncio.TimeoutError:
+                with anyio.fail_after(timeout):
+                    return await self._updates_receive.receive()
+            except TimeoutError:
                 raise nats.errors.TimeoutError
 
         def __aiter__(self):
@@ -408,9 +375,7 @@ class KeyValue:
             if consumer_info and filters:
                 # If NATS server < 2.10, filters might be ignored.
                 if consumer_info.config.filter_subject != ">":
-                    logger.warning(
-                        "Server may ignore filters if version is < 2.10."
-                    )
+                    logger.warning("Server may ignore filters if version is < 2.10.")
         except Exception as e:
             raise e
 
@@ -472,11 +437,12 @@ class KeyValue:
         """
         subject = f"{self._pre}{keys}"
         watcher = KeyValue.KeyWatcher(self)
-        init_setup: asyncio.Future[bool] = asyncio.Future()
+        init_setup = anyio.Event()
 
         async def watch_updates(msg):
-            if not init_setup.done():
-                await asyncio.wait_for(init_setup, timeout=self._js._timeout)
+            if not init_setup.is_set():
+                with anyio.fail_after(self._js._timeout):
+                    await init_setup.wait()
 
             meta = msg.metadata
             op = None
@@ -487,25 +453,25 @@ class KeyValue:
                 if ignore_deletes:
                     if op == KV_PURGE or op == KV_DEL:
                         if meta.num_pending == 0 and not watcher._init_done:
-                            await watcher._updates.put(None)
+                            await watcher._updates_send.send(None)
                             watcher._init_done = True
                         return
 
             entry = KeyValue.Entry(
                 bucket=self._name,
-                key=msg.subject[len(self._pre):],
+                key=msg.subject[len(self._pre) :],
                 value=msg.data,
                 revision=meta.sequence.stream,
                 delta=meta.num_pending,
                 created=meta.timestamp,
                 operation=op,
             )
-            await watcher._updates.put(entry)
+            await watcher._updates_send.send(entry)
 
             # When there are no more updates send an empty marker
             # to signal that it is done, this will unblock iterators
             if meta.num_pending == 0 and (not watcher._init_done):
-                await watcher._updates.put(None)
+                await watcher._updates_send.send(None)
                 watcher._init_done = True
 
         deliver_policy = None
@@ -524,7 +490,7 @@ class KeyValue:
             headers_only=meta_only,
             inactive_threshold=inactive_threshold,
         )
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
 
         # Check from consumer info what is the number of messages
         # awaiting to be consumed to send the initial signal marker.
@@ -537,12 +503,12 @@ class KeyValue:
             # The consumer subscription will start receiving messages
             # so need to check those that have already made it.
             received = watcher._sub.delivered
-            init_setup.set_result(True)
+            init_setup.set()
             if cinfo.num_pending == 0 and received == 0:
-                await watcher._updates.put(None)
+                await watcher._updates_send.send(None)
                 watcher._init_done = True
         except Exception as err:
-            init_setup.cancel()
+            init_setup.set()  # Set it to unblock any waiters
             await watcher._sub.unsubscribe()
             raise err
 

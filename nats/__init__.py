@@ -18,17 +18,14 @@ from typing import List, Union
 from .aio.client import Client as NATS
 
 
-async def connect(
-    servers: Union[str, List[str]] = ["nats://localhost:4222"],
-    **options
-) -> NATS:
+async def connect(servers: Union[str, List[str]] = ["nats://localhost:4222"], **options) -> NATS:
     """
     :param servers: List of servers to connect.
     :param options: NATS connect options.
 
     ::
 
-        import asyncio
+        import anyio
         import nats
 
         async def main():
@@ -39,7 +36,7 @@ async def connect(
             await nc.close()
 
         if __name__ == '__main__':
-            asyncio.run(main())
+            anyio.run(main)
 
     """
     nc = NATS()

@@ -6,6 +6,9 @@ import ssl
 from typing import List, Optional, Union
 from urllib.parse import ParseResult
 
+import anyio
+from anyio.streams.tls import TLSStream
+
 try:
     import aiohttp
 except ImportError:
@@ -15,11 +18,8 @@ from nats.errors import ProtocolError
 
 
 class Transport(abc.ABC):
-
     @abc.abstractmethod
-    async def connect(
-        self, uri: ParseResult, buffer_size: int, connect_timeout: int
-    ):
+    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: int):
         """
         Connects to a server using the implemented transport. The uri passed is of type ParseResult that can be
         obtained calling urllib.parse.urlparse.
@@ -108,24 +108,17 @@ class Transport(abc.ABC):
 
 
 class TcpTransport(Transport):
-
     def __init__(self):
-        self._bare_io_reader: Optional[asyncio.StreamReader] = None
-        self._io_reader: Optional[asyncio.StreamReader] = None
-        self._bare_io_writer: Optional[asyncio.StreamWriter] = None
-        self._io_writer: Optional[asyncio.StreamWriter] = None
+        self._stream: Optional[anyio.abc.ByteStream] = None
+        self._bare_stream: Optional[anyio.abc.ByteStream] = None
+        self._write_buffer: bytearray = bytearray()
 
-    async def connect(
-        self, uri: ParseResult, buffer_size: int, connect_timeout: int
-    ):
-        r, w = await asyncio.wait_for(
-            asyncio.open_connection(
-                host=uri.hostname,
-                port=uri.port,
-                limit=buffer_size,
-            ),
-            connect_timeout,
-        )
+    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: int):
+        with anyio.fail_after(connect_timeout):
+            stream = await anyio.connect_tcp(
+                remote_host=uri.hostname,
+                remote_port=uri.port,
+            )
         # We keep a reference to the initial transport we used when
         # establishing the connection in case we later upgrade to TLS
         # after getting the first INFO message. This is in order to
@@ -133,8 +126,7 @@ class TcpTransport(Transport):
         # and replace the transport.
         #
         # See https://github.com/nats-io/asyncio-nats/issues/43
-        self._bare_io_reader = self._io_reader = r
-        self._bare_io_writer = self._io_writer = w
+        self._bare_stream = self._stream = stream
 
     async def connect_tls(
         self,
@@ -143,73 +135,77 @@ class TcpTransport(Transport):
         buffer_size: int,
         connect_timeout: int,
     ) -> None:
-        assert self._io_writer, f"{type(self).__name__}.connect must be called first"
+        assert self._stream, f"{type(self).__name__}.connect must be called first"
 
-        # manually recreate the stream reader/writer with a tls upgraded transport
-        reader = asyncio.StreamReader()
-        protocol = asyncio.StreamReaderProtocol(reader)
-        transport_future = asyncio.get_running_loop().start_tls(
-            self._io_writer.transport,
-            protocol,
-            ssl_context,
-            # hostname here will be passed directly as string
-            server_hostname=uri if isinstance(uri, str) else uri.hostname,
-        )
-        transport = await asyncio.wait_for(transport_future, connect_timeout)
-        writer = asyncio.StreamWriter(
-            transport, protocol, reader, asyncio.get_running_loop()
-        )
-        self._io_reader, self._io_writer = reader, writer
+        # Wrap the existing stream with TLS
+        hostname = uri if isinstance(uri, str) else uri.hostname
+        with anyio.fail_after(connect_timeout):
+            self._stream = await TLSStream.wrap(
+                self._stream,
+                ssl_context=ssl_context,
+                server_hostname=hostname,
+                server_side=False,
+            )
 
     def write(self, payload):
-        return self._io_writer.write(payload)
+        self._write_buffer.extend(payload)
 
     def writelines(self, payload):
-        return self._io_writer.writelines(payload)
+        for line in payload:
+            self._write_buffer.extend(line)
 
     async def read(self, buffer_size: int):
-        assert self._io_reader, f"{type(self).__name__}.connect must be called first"
-        return await self._io_reader.read(buffer_size)
+        assert self._stream, f"{type(self).__name__}.connect must be called first"
+        return await self._stream.receive(buffer_size)
 
     async def readline(self):
-        return await self._io_reader.readline()
+        # anyio doesn't have readline, so we need to read byte by byte until \n
+        assert self._stream, f"{type(self).__name__}.connect must be called first"
+        line = bytearray()
+        while True:
+            byte = await self._stream.receive(1)
+            if not byte:
+                break
+            line.extend(byte)
+            if byte == b"\n":
+                break
+        return bytes(line)
 
     async def drain(self):
-        return await self._io_writer.drain()
+        if self._write_buffer:
+            await self._stream.send(bytes(self._write_buffer))
+            self._write_buffer.clear()
 
     async def wait_closed(self):
-        return await self._io_writer.wait_closed()
+        # anyio streams don't have explicit wait_closed
+        pass
 
     def close(self):
-        return self._io_writer.close()
+        if self._stream:
+            # anyio uses async aclose - schedule it as a background task
+            asyncio.create_task(self._stream.aclose())
 
     def at_eof(self):
-        return self._io_reader.at_eof()
+        # anyio doesn't have at_eof, we'll track this differently
+        return self._stream is None
 
     def __bool__(self):
-        return bool(self._io_writer) and bool(self._io_reader)
+        return bool(self._stream)
 
 
 class WebSocketTransport(Transport):
-
     def __init__(self):
         if not aiohttp:
-            raise ImportError(
-                "Could not import aiohttp transport, please install it with `pip install aiohttp`"
-            )
+            raise ImportError("Could not import aiohttp transport, please install it with `pip install aiohttp`")
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._client: aiohttp.ClientSession = aiohttp.ClientSession()
-        self._pending = asyncio.Queue()
-        self._close_task = asyncio.Future()
+        self._pending: list = []
+        self._close_event = anyio.Event()
         self._using_tls: Optional[bool] = None
 
-    async def connect(
-        self, uri: ParseResult, buffer_size: int, connect_timeout: int
-    ):
+    async def connect(self, uri: ParseResult, buffer_size: int, connect_timeout: int):
         # for websocket library, the uri must contain the scheme already
-        self._ws = await self._client.ws_connect(
-            uri.geturl(), timeout=connect_timeout
-        )
+        self._ws = await self._client.ws_connect(uri.geturl(), timeout=connect_timeout)
         self._using_tls = False
 
     async def connect_tls(
@@ -232,7 +228,7 @@ class WebSocketTransport(Transport):
         self._using_tls = True
 
     def write(self, payload):
-        self._pending.put_nowait(payload)
+        self._pending.append(payload)
 
     def writelines(self, payload):
         for message in payload:
@@ -250,19 +246,25 @@ class WebSocketTransport(Transport):
 
     async def drain(self):
         # send all the messages pending
-        while not self._pending.empty():
-            message = self._pending.get_nowait()
+        while self._pending:
+            message = self._pending.pop(0)
             await self._ws.send_bytes(message)
 
     async def wait_closed(self):
-        await self._close_task
+        await self._close_event.wait()
         await self._client.close()
         self._ws = self._client = None
 
     def close(self):
         if not self._ws:
             return
-        self._close_task = asyncio.create_task(self._ws.close())
+
+        # Schedule close in background
+        async def _close():
+            await self._ws.close()
+            self._close_event.set()
+
+        asyncio.create_task(_close())
 
     def at_eof(self):
         return self._ws.closed

@@ -29,6 +29,8 @@ from typing import (
     Optional,
 )
 
+import anyio
+
 import nats.errors
 import nats.js.errors
 from nats.aio.msg import Msg
@@ -118,14 +120,13 @@ class JetStreamContext(JetStreamManager):
         self._hdr_parser = BytesParser()
 
         self._async_reply_prefix: Optional[bytearray] = None
-        self._publish_async_futures: Dict[str, asyncio.Future] = {}
+        # Store both event and result value for each publish
+        self._publish_async_futures: Dict[str, Dict[str, Any]] = {}
 
-        self._publish_async_completed_event = asyncio.Event()
+        self._publish_async_completed_event = anyio.Event()
         self._publish_async_completed_event.set()
 
-        self._publish_async_pending_semaphore = asyncio.Semaphore(
-            publish_async_max_pending
-        )
+        self._publish_async_pending_semaphore = anyio.Semaphore(publish_async_max_pending)
 
     @property
     def _jsm(self) -> JetStreamManager:
@@ -146,24 +147,27 @@ class JetStreamContext(JetStreamManager):
         async_reply_subject = self._async_reply_prefix[:]
         async_reply_subject.extend(b"*")
 
-        await self._nc.subscribe(
-            async_reply_subject.decode(), cb=self._handle_async_reply
-        )
+        await self._nc.subscribe(async_reply_subject.decode(), cb=self._handle_async_reply)
 
     async def _handle_async_reply(self, msg: Msg) -> None:
-        token = msg.subject[len(self._nc._inbox_prefix) + 22 + 2:]
-        future = self._publish_async_futures.get(token)
+        token = msg.subject[len(self._nc._inbox_prefix) + 22 + 2 :]
+        result_dict = self._publish_async_futures.get(token)
 
-        if not future:
+        if not result_dict:
             return
 
-        if future.done():
+        if result_dict["event"].is_set():
             return
 
         # Handle no responders
-        if msg.headers and msg.headers.get(api.Header.STATUS
-                                           ) == NO_RESPONDERS_STATUS:
-            future.set_exception(nats.js.errors.NoStreamResponseError)
+        if msg.headers and msg.headers.get(api.Header.STATUS) == NO_RESPONDERS_STATUS:
+            result_dict["error"] = nats.js.errors.NoStreamResponseError()
+            result_dict["event"].set()
+            # Cleanup
+            self._publish_async_futures.pop(token, None)
+            if len(self._publish_async_futures) == 0:
+                self._publish_async_completed_event.set()
+            result_dict["semaphore"].release()
             return
 
         # Handle response errors
@@ -171,12 +175,24 @@ class JetStreamContext(JetStreamManager):
             resp = json.loads(msg.data)
             if "error" in resp:
                 err = nats.js.errors.APIError.from_error(resp["error"])
-                future.set_exception(err)
+                result_dict["error"] = err
+                result_dict["event"].set()
+                # Cleanup
+                self._publish_async_futures.pop(token, None)
+                if len(self._publish_async_futures) == 0:
+                    self._publish_async_completed_event.set()
+                result_dict["semaphore"].release()
                 return
 
             ack = api.PubAck.from_response(resp)
-            future.set_result(ack)
-        except (asyncio.CancelledError, asyncio.InvalidStateError):
+            result_dict["ack"] = ack
+            result_dict["event"].set()
+            # Cleanup
+            self._publish_async_futures.pop(token, None)
+            if len(self._publish_async_futures) == 0:
+                self._publish_async_completed_event.set()
+            result_dict["semaphore"].release()
+        except anyio.get_cancelled_exc_class():
             pass
 
     async def publish(
@@ -219,7 +235,7 @@ class JetStreamContext(JetStreamManager):
         wait_stall: Optional[float] = None,
         stream: Optional[str] = None,
         headers: Optional[Dict] = None,
-    ) -> asyncio.Future[api.PubAck]:
+    ) -> Dict[str, Any]:  # Returns dict with 'event' and 'ack' keys
         """
         emits a new message to JetStream and returns a future that can be awaited for acknowledgement.
         """
@@ -234,41 +250,36 @@ class JetStreamContext(JetStreamManager):
             hdr[api.Header.EXPECTED_STREAM] = stream
 
         try:
-            await asyncio.wait_for(
-                self._publish_async_pending_semaphore.acquire(),
-                timeout=wait_stall
-            )
-        except (asyncio.TimeoutError, asyncio.CancelledError):
+            with anyio.fail_after(wait_stall):
+                await self._publish_async_pending_semaphore.acquire()
+        except TimeoutError:
+            raise nats.js.errors.TooManyStalledMsgsError
+        except anyio.get_cancelled_exc_class():
             raise nats.js.errors.TooManyStalledMsgsError
 
         # Use a new NUID + couple of unique token bytes to identify the request,
-        # then use the future to get the response.
+        # then use an event to get the response.
         token = self._nc._nuid.next()
         token.extend(token_hex(2).encode())
         inbox = self._async_reply_prefix[:]
         inbox.extend(token)
 
-        future: asyncio.Future = asyncio.Future()
+        # Create event and result holder
+        result_dict = {
+            "event": anyio.Event(),
+            "ack": None,
+            "token": token.decode(),
+            "semaphore": self._publish_async_pending_semaphore,
+        }
 
-        def handle_done(future):
-            self._publish_async_futures.pop(token.decode(), None)
-            if len(self._publish_async_futures) == 0:
-                self._publish_async_completed_event.set()
-
-            self._publish_async_pending_semaphore.release()
-
-        future.add_done_callback(handle_done)
-
-        self._publish_async_futures[token.decode()] = future
+        self._publish_async_futures[token.decode()] = result_dict
 
         if self._publish_async_completed_event.is_set():
             self._publish_async_completed_event.clear()
 
-        await self._nc.publish(
-            subject, payload, reply=inbox.decode(), headers=hdr
-        )
+        await self._nc.publish(subject, payload, reply=inbox.decode(), headers=hdr)
 
-        return future
+        return result_dict
 
     def publish_async_pending(self) -> int:
         """
@@ -347,7 +358,7 @@ class JetStreamContext(JetStreamManager):
                 await js.subscribe('hello', 'workers', cb=cb)
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
 
         """
         if stream is None:
@@ -359,9 +370,7 @@ class JetStreamContext(JetStreamManager):
         # If using a queue, that will be the consumer/durable name.
         if queue:
             if durable and durable != queue:
-                raise nats.js.errors.Error(
-                    f"cannot create queue subscription '{queue}' to consumer '{durable}'"
-                )
+                raise nats.js.errors.Error(f"cannot create queue subscription '{queue}' to consumer '{durable}'")
             else:
                 durable = queue
 
@@ -393,9 +402,7 @@ class JetStreamContext(JetStreamManager):
                 elif consumer_info.push_bound:
                     # Need to reject a non queue subscription to a non queue consumer
                     # if the consumer is already bound.
-                    raise nats.js.errors.Error(
-                        "consumer is already bound to a subscription"
-                    )
+                    raise nats.js.errors.Error("consumer is already bound to a subscription")
             else:
                 if not queue:
                     raise nats.js.errors.Error(
@@ -483,8 +490,7 @@ class JetStreamContext(JetStreamManager):
         #
         # In case ack policy is none then we also do not require to ack.
         #
-        if cb and (not manual_ack) and (config.ack_policy
-                                        is not api.AckPolicy.NONE):
+        if cb and (not manual_ack) and (config.ack_policy is not api.AckPolicy.NONE):
             cb = self._auto_ack_callback(cb)
         if config.deliver_subject is None:
             raise TypeError("config.deliver_subject is required")
@@ -508,19 +514,18 @@ class JetStreamContext(JetStreamManager):
             ccreq=config,
         )
 
+        # Using asyncio for background task creation
+        # Full anyio port would use task groups in structured concurrency
         if config.idle_heartbeat:
             sub._jsi._hbtask = asyncio.create_task(sub._jsi.activity_check())
 
         if ordered_consumer:
-            sub._jsi._fctask = asyncio.create_task(
-                sub._jsi.check_flow_control_response()
-            )
+            sub._jsi._fctask = asyncio.create_task(sub._jsi.check_flow_control_response())
 
         return psub
 
     @staticmethod
     def _auto_ack_callback(callback: Callback) -> Callback:
-
         async def new_callback(msg: Msg) -> None:
             await callback(msg)
             try:
@@ -567,7 +572,7 @@ class JetStreamContext(JetStreamManager):
                 await nc.close()
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
 
         """
         if stream is None:
@@ -641,7 +646,7 @@ class JetStreamContext(JetStreamManager):
                 await nc.close()
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
 
         """
         if not stream:
@@ -687,9 +692,11 @@ class JetStreamContext(JetStreamManager):
 
     @classmethod
     def _is_temporary_error(cls, status: Optional[str]) -> bool:
-        if (status == api.StatusCode.NO_MESSAGES
-                or status == api.StatusCode.CONFLICT
-                or status == api.StatusCode.REQUEST_TIMEOUT):
+        if (
+            status == api.StatusCode.NO_MESSAGES
+            or status == api.StatusCode.CONFLICT
+            or status == api.StatusCode.REQUEST_TIMEOUT
+        ):
             return True
         else:
             return False
@@ -702,14 +709,12 @@ class JetStreamContext(JetStreamManager):
             return False
 
     @classmethod
-    def _time_until(cls, timeout: Optional[float],
-                    start_time: float) -> Optional[float]:
+    def _time_until(cls, timeout: Optional[float], start_time: float) -> Optional[float]:
         if timeout is None:
             return None
         return timeout - (time.monotonic() - start_time)
 
     class _JSI:
-
         def __init__(
             self,
             js: JetStreamContext,
@@ -769,13 +774,13 @@ class JetStreamContext(JetStreamManager):
                     # Wait for all idle heartbeats to be received,
                     # one of them would have toggled the state of the
                     # consumer back to being active.
-                    await asyncio.sleep(self._hbi * hbc_threshold)
+                    await anyio.sleep(self._hbi * hbc_threshold)
                     active = self._active
                     self._active = False
                     if not active:
                         if self._ordered:
                             await self.reset_ordered_consumer(self._sseq + 1)
-                except asyncio.CancelledError:
+                except anyio.get_cancelled_exc_class():
                     break
 
         async def check_flow_control_response(self):
@@ -784,8 +789,7 @@ class JetStreamContext(JetStreamManager):
                     if self._conn.is_closed:
                         break
 
-                    if (self._fciseq -
-                            self._psub._pending_queue.qsize()) >= self._fcd:
+                    if (self._fciseq - self._psub._pending_queue.qsize()) >= self._fcd:
                         fc_reply = self._fcr
                         try:
                             if fc_reply:
@@ -794,12 +798,11 @@ class JetStreamContext(JetStreamManager):
                             pass
                         self._fcr = None
                         self._fcd = 0
-                    await asyncio.sleep(0.25)
-                except asyncio.CancelledError:
+                    await anyio.sleep(0.25)
+                except anyio.get_cancelled_exc_class():
                     break
 
-        async def check_for_sequence_mismatch(self,
-                                              msg: Msg) -> Optional[bool]:
+        async def check_for_sequence_mismatch(self, msg: Msg) -> Optional[bool]:
             self._active = True
             if not self._cmeta:
                 return None
@@ -817,9 +820,7 @@ class JetStreamContext(JetStreamManager):
                 sseq = int(tokens[5])  # stream sequence
 
                 if self._ordered:
-                    did_reset = await self.reset_ordered_consumer(
-                        self._sseq + 1
-                    )
+                    did_reset = await self.reset_ordered_consumer(self._sseq + 1)
                 else:
                     ecs = nats.js.errors.ConsumerSequenceMismatchError(
                         stream_resume_sequence=sseq,
@@ -852,7 +853,7 @@ class JetStreamContext(JetStreamManager):
             await self._conn._send_subscribe(self._sub)
 
             # relinquish cpu to let proto commands make it to the server.
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
 
             # Reset some items in jsi.
             self._cmeta = None
@@ -874,11 +875,7 @@ class JetStreamContext(JetStreamManager):
 
         async def recreate_consumer(self) -> None:
             try:
-                cinfo = await self._js._jsm.add_consumer(
-                    self._stream,
-                    config=self._ccreq,
-                    timeout=self._js._timeout
-                )
+                cinfo = await self._js._jsm.add_consumer(self._stream, config=self._ccreq, timeout=self._js._timeout)
                 self._psub._consumer = cinfo.name
             except Exception as err:
                 await self._conn._error_cb(err)
@@ -1043,9 +1040,7 @@ class JetStreamContext(JetStreamManager):
             """
             consumer_info gets the current info of the consumer from this subscription.
             """
-            info = await self._js._jsm.consumer_info(
-                self._stream, self._consumer
-            )
+            info = await self._js._jsm.consumer_info(self._stream, self._consumer)
             return info
 
         async def fetch(
@@ -1080,7 +1075,7 @@ class JetStreamContext(JetStreamManager):
                     await nc.close()
 
                 if __name__ == '__main__':
-                    asyncio.run(main())
+                    anyio.run(main)
             """
             if self._sub is None:
                 raise ValueError("nats: invalid subscription")
@@ -1091,9 +1086,7 @@ class JetStreamContext(JetStreamManager):
             if timeout is not None and timeout <= 0:
                 raise ValueError("nats: invalid fetch timeout")
 
-            expires = int(
-                timeout * 1_000_000_000
-            ) - 100_000 if timeout else None
+            expires = int(timeout * 1_000_000_000) - 100_000 if timeout else None
             if batch == 1:
                 msg = await self._fetch_one(expires, timeout, heartbeat)
                 return [msg]
@@ -1129,9 +1122,7 @@ class JetStreamContext(JetStreamManager):
             if expires:
                 next_req["expires"] = int(expires)
             if heartbeat:
-                next_req["idle_heartbeat"] = int(
-                    heartbeat * 1_000_000_000
-                )  # to nanoseconds
+                next_req["idle_heartbeat"] = int(heartbeat * 1_000_000_000)  # to nanoseconds
 
             await self._nc.publish(
                 self._nms,
@@ -1143,9 +1134,7 @@ class JetStreamContext(JetStreamManager):
             got_any_response = False
             while True:
                 try:
-                    deadline = JetStreamContext._time_until(
-                        timeout, start_time
-                    )
+                    deadline = JetStreamContext._time_until(timeout, start_time)
                     # Wait for the response or raise timeout.
                     msg = await self._sub.next_msg(timeout=deadline)
 
@@ -1164,10 +1153,8 @@ class JetStreamContext(JetStreamManager):
                             raise nats.js.errors.APIError.from_msg(msg)
                     else:
                         return msg
-                except asyncio.TimeoutError:
-                    deadline = JetStreamContext._time_until(
-                        timeout, start_time
-                    )
+                except TimeoutError:
+                    deadline = JetStreamContext._time_until(timeout, start_time)
                     if deadline is not None and deadline < 0:
                         # No response from the consumer could have been
                         # due to a reconnect while the fetch request,
@@ -1214,20 +1201,18 @@ class JetStreamContext(JetStreamManager):
             if expires:
                 next_req["expires"] = expires
             if heartbeat:
-                next_req["idle_heartbeat"] = int(
-                    heartbeat * 1_000_000_000
-                )  # to nanoseconds
+                next_req["idle_heartbeat"] = int(heartbeat * 1_000_000_000)  # to nanoseconds
             next_req["no_wait"] = True
             await self._nc.publish(
                 self._nms,
                 json.dumps(next_req).encode(),
                 self._deliver,
             )
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
 
             try:
                 msg = await self._sub.next_msg(timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # Return any message that was already available in the internal queue.
                 if msgs:
                     return msgs
@@ -1248,9 +1233,7 @@ class JetStreamContext(JetStreamManager):
 
                 try:
                     for i in range(0, needed):
-                        deadline = JetStreamContext._time_until(
-                            timeout, start_time
-                        )
+                        deadline = JetStreamContext._time_until(timeout, start_time)
                         msg = await self._sub.next_msg(timeout=deadline)
                         status = JetStreamContext.is_status_msg(msg)
                         if status == api.StatusCode.NO_MESSAGES or status == api.StatusCode.REQUEST_TIMEOUT:
@@ -1264,7 +1247,7 @@ class JetStreamContext(JetStreamManager):
                         elif JetStreamContext._is_processable_msg(status, msg):
                             needed -= 1
                             msgs.append(msg)
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     # Ignore any timeout errors at this point since
                     # at least one message has already arrived.
                     pass
@@ -1280,16 +1263,14 @@ class JetStreamContext(JetStreamManager):
             if expires:
                 next_req["expires"] = expires
             if heartbeat:
-                next_req["idle_heartbeat"] = int(
-                    heartbeat * 1_000_000_000
-                )  # to nanoseconds
+                next_req["idle_heartbeat"] = int(heartbeat * 1_000_000_000)  # to nanoseconds
 
             await self._nc.publish(
                 self._nms,
                 json.dumps(next_req).encode(),
                 self._deliver,
             )
-            await asyncio.sleep(0)
+            await anyio.sleep(0)
 
             # Get the immediate next message which could be a status message
             # or a processable message.
@@ -1306,14 +1287,14 @@ class JetStreamContext(JetStreamManager):
                     # if this timed out then let the error be raised.
                     try:
                         msg = await self._sub.next_msg(timeout=deadline)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         if got_any_response:
                             raise FetchTimeoutError
                         raise
                 else:
                     try:
                         msg = await self._sub.next_msg(timeout=deadline)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         # Ignore any timeout since already got at least a message.
                         break
 
@@ -1338,9 +1319,7 @@ class JetStreamContext(JetStreamManager):
             # Wait for the rest of the messages to be delivered to the internal pending queue.
             try:
                 for _ in range(needed):
-                    deadline = JetStreamContext._time_until(
-                        timeout, start_time
-                    )
+                    deadline = JetStreamContext._time_until(timeout, start_time)
                     if deadline is not None and deadline < 0:
                         return msgs
 
@@ -1352,7 +1331,7 @@ class JetStreamContext(JetStreamManager):
                     if JetStreamContext._is_processable_msg(status, msg):
                         needed -= 1
                         msgs.append(msg)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 # Ignore any timeout errors at this point since
                 # at least one message has already arrived.
                 pass

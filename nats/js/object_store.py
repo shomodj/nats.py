@@ -12,7 +12,6 @@
 # limitations under the License.
 #
 
-import asyncio
 import base64
 import io
 import json
@@ -21,6 +20,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import TYPE_CHECKING, List, Optional, Union
+
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 import nats.errors
 from nats.js import api
@@ -199,19 +201,13 @@ class ObjectStore:
         if info.size == 0:
             return result
 
-        chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(
-            bucket=self._name, obj=info.nuid
-        )
-        sub = await self._js.subscribe(
-            subject=chunk_subj, ordered_consumer=True
-        )
+        chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(bucket=self._name, obj=info.nuid)
+        sub = await self._js.subscribe(subject=chunk_subj, ordered_consumer=True)
 
         h = sha256()
 
-        executor = None
         executor_fn = None
         if writeinto:
-            executor = asyncio.get_running_loop().run_in_executor
             if hasattr(writeinto, "buffer"):
                 executor_fn = writeinto.buffer.write
             else:
@@ -220,8 +216,8 @@ class ObjectStore:
         async for msg in sub._message_iterator:
             tokens = msg._get_metadata_fields(msg.reply)
 
-            if executor:
-                await executor(None, executor_fn, msg.data)
+            if executor_fn:
+                await anyio.to_thread.run_sync(executor_fn, msg.data)
             else:
                 result.data += msg.data
             h.update(msg.data)
@@ -232,9 +228,7 @@ class ObjectStore:
 
                 # Make sure the digest matches.
                 sha = h.digest()
-                digest_str = info.digest.replace(OBJ_DIGEST_TYPE, "").replace(
-                    OBJ_DIGEST_TYPE.upper(), ""
-                )
+                digest_str = info.digest.replace(OBJ_DIGEST_TYPE, "").replace(OBJ_DIGEST_TYPE.upper(), "")
                 rsha = base64.urlsafe_b64decode(digest_str)
                 if not sha == rsha:
                     raise DigestMismatchError
@@ -267,9 +261,7 @@ class ObjectStore:
         newnuid = self._js._nc._nuid.next()
 
         # Create a random subject prefixed with the object stream name.
-        chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(
-            bucket=self._name, obj=newnuid.decode()
-        )
+        chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(bucket=self._name, obj=newnuid.decode())
 
         # Grab existing meta info (einfo). Ok to be found or not found, any other error is a problem.
         # Chunks on the old nuid can be cleaned up at the end.
@@ -279,14 +271,14 @@ class ObjectStore:
             pass
 
         # Normalize based on type but treat all as readers.
-        executor = None
+        use_executor = False
         if isinstance(data, str):
             data = io.BytesIO(data.encode())
         elif isinstance(data, bytes):
             data = io.BytesIO(data)
         elif hasattr(data, "readinto") or isinstance(data, io.BufferedIOBase):
             # Need to delegate to a threaded executor to avoid blocking.
-            executor = asyncio.get_running_loop().run_in_executor
+            use_executor = True
         elif hasattr(data, "buffer") or isinstance(data, io.TextIOWrapper):
             data = data.buffer
         else:
@@ -311,8 +303,8 @@ class ObjectStore:
         while True:
             try:
                 n = None
-                if executor:
-                    n = await executor(None, data.readinto, chunk)
+                if use_executor:
+                    n = await anyio.to_thread.run_sync(data.readinto, chunk)
                 else:
                     n = data.readinto(chunk)
 
@@ -330,9 +322,7 @@ class ObjectStore:
         sha = h.digest()
         info.size = total
         info.chunks = sent
-        info.digest = OBJ_DIGEST_TEMPLATE.format(
-            digest=base64.urlsafe_b64encode(sha).decode()
-        )
+        info.digest = OBJ_DIGEST_TEMPLATE.format(digest=base64.urlsafe_b64encode(sha).decode())
 
         # Prepare the meta message.
         meta_subj = OBJ_META_PRE_TEMPLATE.format(
@@ -355,9 +345,7 @@ class ObjectStore:
 
         # Delete any original chunks.
         if einfo is not None and not einfo.deleted:
-            chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(
-                bucket=self._name, obj=einfo.nuid
-            )
+            chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(bucket=self._name, obj=einfo.nuid)
             await self._js.purge_stream(self._stream, subject=chunk_subj)
 
         return info
@@ -424,10 +412,12 @@ class ObjectStore:
             await self._js.purge_stream(self._stream, subject=meta_subj)
 
     class ObjectWatcher:
-
         def __init__(self, js):
             self._js = js
-            self._updates = asyncio.Queue(maxsize=256)
+            # Create anyio memory object streams for updates
+            self._updates_send: MemoryObjectSendStream[Optional[api.ObjectInfo]]
+            self._updates_receive: MemoryObjectReceiveStream[Optional[api.ObjectInfo]]
+            self._updates_send, self._updates_receive = anyio.create_memory_object_stream(max_buffer_size=256)
             self._sub = None
             self._pending: Optional[int] = None
 
@@ -446,15 +436,16 @@ class ObjectStore:
             updates fetches the next update from a watcher.
             """
             try:
-                return await asyncio.wait_for(self._updates.get(), timeout)
-            except asyncio.TimeoutError:
+                with anyio.fail_after(timeout):
+                    return await self._updates_receive.receive()
+            except TimeoutError:
                 raise nats.errors.TimeoutError
 
         def __aiter__(self):
             return self
 
         async def __anext__(self):
-            entry = await self._updates.get()
+            entry = await self._updates_receive.receive()
             if not entry:
                 raise StopAsyncIteration
             else:
@@ -469,7 +460,9 @@ class ObjectStore:
         """
         watch for changes in the underlying store and receive meta information updates.
         """
-        all_meta = OBJ_ALL_META_PRE_TEMPLATE.format(bucket=self._name, )
+        all_meta = OBJ_ALL_META_PRE_TEMPLATE.format(
+            bucket=self._name,
+        )
         watcher = ObjectStore.ObjectWatcher(self)
 
         async def watch_updates(msg):
@@ -477,19 +470,19 @@ class ObjectStore:
             info = api.ObjectInfo.from_response(json.loads(msg.data))
 
             if (not ignore_deletes) or (not info.deleted):
-                await watcher._updates.put(info)
+                await watcher._updates_send.send(info)
 
             # When there are no more updates send an empty marker
             # to signal that it is done, this will unblock iterators
             if (not watcher._init_done) and meta.num_pending == 0:
                 watcher._init_done = True
-                await watcher._updates.put(None)
+                await watcher._updates_send.send(None)
 
         try:
             await self._js.get_last_msg(self._stream, all_meta)
         except NotFoundError:
             watcher._init_done = True
-            await watcher._updates.put(None)
+            await watcher._updates_send.send(None)
 
         deliver_policy = None
         if not include_history:
@@ -501,7 +494,7 @@ class ObjectStore:
             ordered_consumer=True,
             deliver_policy=deliver_policy,
         )
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
 
         return watcher
 
@@ -518,9 +511,7 @@ class ObjectStore:
             raise BadObjectMetaError
 
         # Purge chunks for the object.
-        chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(
-            bucket=self._name, obj=info.nuid
-        )
+        chunk_subj = OBJ_CHUNKS_PRE_TEMPLATE.format(bucket=self._name, obj=info.nuid)
 
         # Reset meta values.
         info.deleted = True

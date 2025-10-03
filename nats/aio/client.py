@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import ipaddress
 import json
 import logging
@@ -32,6 +33,9 @@ from random import shuffle
 from secrets import token_hex
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import ParseResult, urlparse
+
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 
 try:
     from fast_mail_parser import parse_email
@@ -128,7 +132,6 @@ class Srv:
 
 
 class ServerVersion:
-
     def __init__(self, server_version: str) -> None:
         self._server_version = server_version
         self._major_version: Optional[int] = None
@@ -160,9 +163,7 @@ class ServerVersion:
         _REGEX = re.compile(_SEMVER_REGEX, re.VERBOSE)
         match = _REGEX.match(self._server_version)
         if match is None:
-            raise ValueError(
-                f"{self._server_version} is not a valid Semantic Version"
-            )
+            raise ValueError(f"{self._server_version} is not a valid Semantic Version")
         matches = match.groupdict()
         self._major_version = int(matches["major"])
         self._minor_version = int(matches["minor"])
@@ -170,9 +171,7 @@ class ServerVersion:
         self._prerelease_version = matches["prerelease"] or ""
         self._build_version = matches["buildmetadata"] or ""
         if self._build_version:
-            self._dev_version = '+'.join([
-                self._prerelease_version, self._build_version
-            ])
+            self._dev_version = "+".join([self._prerelease_version, self._build_version])
         else:
             self._dev_version = self._prerelease_version
 
@@ -247,11 +246,11 @@ class Client:
         self._current_server: Optional[Srv] = None
         self._server_info: Dict[str, Any] = {}
         self._server_pool: List[Srv] = []
-        self._reading_task: Optional[asyncio.Task] = None
-        self._ping_interval_task: Optional[asyncio.Task] = None
+        self._reading_task: Optional[Any] = None  # asyncio.Task when running on asyncio
+        self._ping_interval_task: Optional[Any] = None
         self._pings_outstanding: int = 0
         self._pongs_received: int = 0
-        self._pongs: List[asyncio.Future] = []
+        self._pongs: List[anyio.Event] = []
         self._transport: Optional[Transport] = None
         self._err: Optional[Exception] = None
 
@@ -262,8 +261,8 @@ class Client:
         self._discovered_server_cb: Optional[Callback] = None
         self._reconnected_cb: Optional[Callback] = None
 
-        self._reconnection_task: Optional[asyncio.Task[None]] = None
-        self._reconnection_task_future: Optional[asyncio.Future] = None
+        self._reconnection_task: Optional[Any] = None  # asyncio.Task when running on asyncio
+        self._reconnection_event: Optional[anyio.Event] = None
         self._max_payload: int = DEFAULT_MAX_PAYLOAD_SIZE
 
         # client id that the NATS server knows about.
@@ -282,13 +281,15 @@ class Client:
         # max pending size is the maximum size of the data that can be buffered.
         self._max_pending_size: int = 0
 
-        self._flush_queue: Optional[asyncio.Queue[asyncio.Future[Any]]] = None
-        self._flusher_task: Optional[asyncio.Task] = None
+        self._flush_send: Optional[MemoryObjectSendStream[anyio.Event]] = None
+        self._flush_receive: Optional[MemoryObjectReceiveStream[anyio.Event]] = None
+        self._flusher_task: Optional[Any] = None  # asyncio.Task when running on asyncio
         self._flush_timeout: Optional[float] = 0
         self._hdr_parser: BytesParser = BytesParser()
 
         # New style request/response
-        self._resp_map: Dict[str, asyncio.Future] = {}
+        # Store both the event and the response value
+        self._resp_map: Dict[str, Dict[str, Any]] = {}  # token -> {"event": Event, "value": Msg}
         self._resp_sub_prefix: Optional[bytearray] = None
         self._nuid = NUID()
         self._inbox_prefix = bytearray(DEFAULT_INBOX_PREFIX)
@@ -373,7 +374,7 @@ class Client:
 
         Connecting setting all callbacks::
 
-            import asyncio
+            import anyio
             import nats
 
             async def main():
@@ -409,20 +410,20 @@ class Client:
                 await nc.close()
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
 
         Using a context manager::
 
-            import asyncio
+            import anyio
             import nats
 
             async def main():
 
-                is_done = asyncio.Future()
+                is_done = anyio.Event()
 
                 async def closed_cb():
                     print('Connection to NATS is closed.')
-                    is_done.set_result(True)
+                    is_done.set()
 
                 async with (await nats.connect('nats://demo.nats.io:4222', closed_cb=closed_cb)) as nc:
                     print(f'Connected to NATS at {nc.connected_url.netloc}...')
@@ -439,23 +440,24 @@ class Client:
 
                     for i in range(0, 10):
                         await nc.publish('discover', b'hello world')
-                        await asyncio.sleep(0.1)
+                        await anyio.sleep(0.1)
 
-                await asyncio.wait_for(is_done, 60.0)
+                with anyio.fail_after(60.0):
+                    await is_done.wait()
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
 
         """
 
         for cb in [
-                error_cb,
-                disconnected_cb,
-                closed_cb,
-                reconnected_cb,
-                discovered_server_cb,
+            error_cb,
+            disconnected_cb,
+            closed_cb,
+            reconnected_cb,
+            discovered_server_cb,
         ]:
-            if cb and not asyncio.iscoroutinefunction(cb):
+            if cb and not inspect.iscoroutinefunction(cb):
                 raise errors.InvalidCallbackTypeError
 
         self._setup_server_pool(servers)
@@ -511,13 +513,12 @@ class Client:
         if user or password or token or server_auth_configured:
             self._auth_configured = True
 
-        if (self._user_credentials is not None or self._nkeys_seed is not None
-                or self._nkeys_seed_str is not None):
+        if self._user_credentials is not None or self._nkeys_seed is not None or self._nkeys_seed_str is not None:
             self._auth_configured = True
             self._setup_nkeys_connect()
 
         # Queue used to trigger flushes to the socket.
-        self._flush_queue = asyncio.Queue(maxsize=flusher_queue_size)
+        self._flush_send, self._flush_receive = anyio.create_memory_object_stream(max_buffer_size=flusher_queue_size)
 
         # Max size of buffer used for flushing commands to the server.
         self._max_pending_size = pending_size
@@ -532,9 +533,7 @@ class Client:
             try:
                 await self._select_next_server()
                 await self._process_connect_init()
-                assert (
-                    self._current_server
-                ), "the current server must be set by _select_next_server"
+                assert self._current_server, "the current server must be set by _select_next_server"
                 self._current_server.reconnects = 0
                 break
             except errors.NoServersError as e:
@@ -543,7 +542,7 @@ class Client:
                     continue
                 self._err = e
                 raise e
-            except (OSError, errors.Error, asyncio.TimeoutError) as e:
+            except (OSError, errors.Error, TimeoutError) as e:
                 self._err = e
                 await self._error_cb(e)
 
@@ -598,8 +597,7 @@ class Client:
                 return sig
 
             self._signature_cb = sig_cb
-        elif (isinstance(creds, str) or isinstance(creds, UserString)
-              or isinstance(creds, Path)):
+        elif isinstance(creds, str) or isinstance(creds, UserString) or isinstance(creds, Path):
             # Define the functions to be able to sign things using nkeys.
             def user_cb() -> bytearray:
                 return self._read_creds_user_jwt(creds)
@@ -620,10 +618,7 @@ class Client:
 
             self._signature_cb = sig_cb
 
-    def _read_creds_user_nkey(
-        self, creds: str | UserString | Path
-    ) -> bytearray:
-
+    def _read_creds_user_nkey(self, creds: str | UserString | Path) -> bytearray:
         def get_user_seed(f):
             for line in f:
                 # Detect line where the NKEY would start and end,
@@ -652,7 +647,6 @@ class Client:
             return get_user_seed(f)
 
     def _read_creds_user_jwt(self, creds: str | RawCredentials | Path):
-
         def get_user_jwt(f):
             user_jwt = None
             while True:
@@ -661,7 +655,7 @@ class Client:
                     user_jwt = bytearray(f.readline())
                     break
             # Remove trailing line break but reusing same memory view.
-            return user_jwt[:len(user_jwt) - 1]
+            return user_jwt[: len(user_jwt) - 1]
 
         if isinstance(creds, UserString):
             return get_user_jwt(BytesIO(creds.data.encode()))
@@ -670,9 +664,7 @@ class Client:
             return get_user_jwt(f)
 
     def _setup_nkeys_seed_connect(self) -> None:
-        assert (
-            self._nkeys_seed or self._nkeys_seed_str
-        ), "Client.connect must be called first"
+        assert self._nkeys_seed or self._nkeys_seed_str, "Client.connect must be called first"
 
         import nkeys
 
@@ -724,35 +716,28 @@ class Client:
         # Kick the flusher once again so that Task breaks and avoid pending futures.
         await self._flush_pending()
 
-        if self._reading_task is not None and not self._reading_task.cancelled(
-        ):
+        if self._reading_task is not None and not self._reading_task.cancelled():
             self._reading_task.cancel()
 
-        if (self._ping_interval_task is not None
-                and not self._ping_interval_task.cancelled()):
+        if self._ping_interval_task is not None and not self._ping_interval_task.cancelled():
             self._ping_interval_task.cancel()
 
-        if self._flusher_task is not None and not self._flusher_task.cancelled(
-        ):
+        if self._flusher_task is not None and not self._flusher_task.cancelled():
             self._flusher_task.cancel()
 
-        if self._reconnection_task is not None and not self._reconnection_task.done(
-        ):
+        if self._reconnection_task is not None and not self._reconnection_task.done():
             self._reconnection_task.cancel()
 
             # Wait for the reconnection task to be done which should be soon.
             try:
-                if (self._reconnection_task_future is not None
-                        and not self._reconnection_task_future.cancelled()):
-                    await asyncio.wait_for(
-                        self._reconnection_task_future,
-                        self.options["reconnect_time_wait"],
-                    )
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+                if self._reconnection_event is not None and not self._reconnection_event.is_set():
+                    with anyio.fail_after(self.options["reconnect_time_wait"]):
+                        await self._reconnection_event.wait()
+            except (anyio.get_cancelled_exc_class(), TimeoutError):
                 pass
 
         # Relinquish control to allow background tasks to wrap up.
-        await asyncio.sleep(0)
+        await anyio.sleep(0)
 
         if self._current_server is not None and self._transport:
             # In case there is any pending data at this point, flush before disconnecting.
@@ -811,29 +796,17 @@ class Client:
         if self.is_connecting or self.is_reconnecting:
             raise errors.ConnectionReconnectingError
 
-        drain_tasks = []
-        for sub in self._subs.values():
-            coro = sub._drain()
-            task = asyncio.get_running_loop().create_task(coro)
-            drain_tasks.append(task)
-
-        drain_is_done = asyncio.gather(*drain_tasks)
-
-        # Start draining the subscriptions.
-        # Relinquish CPU to allow drain tasks to start in the background,
-        # before setting state to draining.
-        await asyncio.sleep(0)
+        # Drain all subscriptions concurrently using anyio task group
         self._status = Client.DRAINING_SUBS
 
         try:
-            await asyncio.wait_for(
-                drain_is_done, self.options["drain_timeout"]
-            )
-        except asyncio.TimeoutError:
-            drain_is_done.exception()
-            drain_is_done.cancel()
+            with anyio.fail_after(self.options["drain_timeout"]):
+                async with anyio.create_task_group() as tg:
+                    for sub in self._subs.values():
+                        tg.start_soon(sub._drain)
+        except TimeoutError:
             await self._error_cb(errors.DrainTimeoutError())
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             pass
         finally:
             self._status = Client.DRAINING_PUBS
@@ -857,7 +830,7 @@ class Client:
 
         ::
 
-            import asyncio
+            import anyio
             import nats
 
             async def main():
@@ -888,7 +861,7 @@ class Client:
                     print('Headers:', msg.header)
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
 
         """
 
@@ -899,18 +872,14 @@ class Client:
 
         payload_size = len(payload)
         if not self.is_connected:
-            if (self._max_pending_size <= 0
-                    or payload_size + self._pending_data_size
-                    > self._max_pending_size):
+            if self._max_pending_size <= 0 or payload_size + self._pending_data_size > self._max_pending_size:
                 # Cannot publish during a reconnection when the buffering is disabled,
                 # or if pending buffer is already full.
                 raise errors.OutboundBufferLimitError
 
         if payload_size > self._max_payload:
             raise errors.MaxPayloadError
-        await self._send_publish(
-            subject, reply, payload, payload_size, headers
-        )
+        await self._send_publish(subject, reply, payload, payload_size, headers)
 
     async def _send_publish(
         self,
@@ -958,7 +927,7 @@ class Client:
         subject: str,
         queue: str = "",
         cb: Optional[Callable[[Msg], Awaitable[None]]] = None,
-        future: Optional[asyncio.Future] = None,
+        future: Optional[Any] = None,  # Can be dict with event or legacy asyncio.Future
         max_msgs: int = 0,
         pending_msgs_limit: int = DEFAULT_SUB_PENDING_MSGS_LIMIT,
         pending_bytes_limit: int = DEFAULT_SUB_PENDING_BYTES_LIMIT,
@@ -1024,19 +993,18 @@ class Client:
         self._resp_sub_prefix.extend(b".")
         resp_mux_subject = self._resp_sub_prefix[:]
         resp_mux_subject.extend(b"*")
-        await self.subscribe(
-            resp_mux_subject.decode(), cb=self._request_sub_callback
-        )
+        await self.subscribe(resp_mux_subject.decode(), cb=self._request_sub_callback)
 
     async def _request_sub_callback(self, msg: Msg) -> None:
-        token = msg.subject[len(self._inbox_prefix) + 22 + 2:]
-        future = self._resp_map.get(token)
+        token = msg.subject[len(self._inbox_prefix) + 22 + 2 :]
+        resp_data = self._resp_map.get(token)
 
-        if not future:
+        if not resp_data:
             return
 
-        if not future.done():
-            future.set_result(msg)
+        if not resp_data["event"].is_set():
+            resp_data["value"] = msg
+            resp_data["event"].set()
 
     async def request(
         self,
@@ -1054,15 +1022,10 @@ class Client:
         """
         if old_style:
             # FIXME: Support headers in old style requests.
-            return await self._request_old_style(
-                subject, payload, timeout=timeout
-            )
+            return await self._request_old_style(subject, payload, timeout=timeout)
         else:
-            msg = await self._request_new_style(
-                subject, payload, timeout=timeout, headers=headers
-            )
-        if (msg.headers and msg.headers.get(nats.js.api.Header.STATUS)
-                == NO_RESPONDERS_STATUS):
+            msg = await self._request_new_style(subject, payload, timeout=timeout, headers=headers)
+        if msg.headers and msg.headers.get(nats.js.api.Header.STATUS) == NO_RESPONDERS_STATUS:
             raise errors.NoRespondersError
         return msg
 
@@ -1086,23 +1049,23 @@ class Client:
         inbox = self._resp_sub_prefix[:]
         inbox.extend(token)
 
-        # Then use the future to get the response.
-        future: asyncio.Future = asyncio.Future()
-        future.add_done_callback(
-            lambda f: self._resp_map.pop(token.decode(), None)
-        )
-        self._resp_map[token.decode()] = future
+        # Then use an event to get the response.
+        event = anyio.Event()
+        token_str = token.decode()
+        self._resp_map[token_str] = {"event": event, "value": None}
 
         # Publish the request
-        await self.publish(
-            subject, payload, reply=inbox.decode(), headers=headers
-        )
+        await self.publish(subject, payload, reply=inbox.decode(), headers=headers)
 
         # Wait for the response or give up on timeout.
         try:
-            return await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
+            with anyio.fail_after(timeout):
+                await event.wait()
+                return self._resp_map[token_str]["value"]
+        except TimeoutError:
             raise errors.TimeoutError
+        finally:
+            self._resp_map.pop(token_str, None)
 
     def new_inbox(self) -> str:
         """
@@ -1120,9 +1083,7 @@ class Client:
         next_inbox.extend(self._nuid.next())
         return next_inbox.decode()
 
-    async def _request_old_style(
-        self, subject: str, payload: bytes, timeout: float = 1
-    ) -> Msg:
+    async def _request_old_style(self, subject: str, payload: bytes, timeout: float = 1) -> Msg:
         """
         Implements the request/response pattern via pub/sub
         using an ephemeral subscription which will be published
@@ -1131,21 +1092,22 @@ class Client:
         """
         inbox = self.new_inbox()
 
-        future: asyncio.Future[Msg] = asyncio.Future()
-        sub = await self.subscribe(inbox, future=future, max_msgs=1)
+        # Use a dict to store the message since anyio.Event doesn't hold values
+        response_data = {"msg": None, "event": anyio.Event()}
+        sub = await self.subscribe(inbox, future=response_data, max_msgs=1)
         await sub.unsubscribe(limit=1)
         await self.publish(subject, payload, reply=inbox)
 
         try:
-            msg = await asyncio.wait_for(future, timeout)
+            with anyio.fail_after(timeout):
+                await response_data["event"].wait()
+                msg = response_data["msg"]
             if msg.headers:
-                if msg.headers.get(nats.js.api.Header.STATUS
-                                   ) == NO_RESPONDERS_STATUS:
+                if msg.headers.get(nats.js.api.Header.STATUS) == NO_RESPONDERS_STATUS:
                     raise errors.NoRespondersError
             return msg
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await sub.unsubscribe()
-            future.cancel()
             raise errors.TimeoutError
 
     async def _send_unsubscribe(self, sid: int, limit: int = 0) -> None:
@@ -1167,12 +1129,12 @@ class Client:
         if self.is_closed:
             raise errors.ConnectionClosedError
 
-        future: asyncio.Future = asyncio.Future()
+        event = anyio.Event()
         try:
-            await self._send_ping(future)
-            await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
-            future.cancel()
+            await self._send_ping(event)
+            with anyio.fail_after(timeout):
+                await event.wait()
+        except TimeoutError:
             raise errors.FlushTimeoutError
 
     @property
@@ -1239,10 +1201,7 @@ class Client:
 
     @property
     def is_draining(self) -> bool:
-        return (
-            self._status == Client.DRAINING_SUBS
-            or self._status == Client.DRAINING_PUBS
-        )
+        return self._status == Client.DRAINING_SUBS or self._status == Client.DRAINING_PUBS
 
     @property
     def is_draining_pubs(self) -> bool:
@@ -1275,8 +1234,7 @@ class Client:
         else:
             self._pending.append(cmd)
         self._pending_data_size += len(cmd)
-        if (self._max_pending_size > 0
-                and self._pending_data_size > self._max_pending_size):
+        if self._max_pending_size > 0 and self._pending_data_size > self._max_pending_size:
             # Only flush force timeout on publish
             await self._flush_pending(force_flush=True)
 
@@ -1284,24 +1242,25 @@ class Client:
         self,
         force_flush: bool = False,
     ) -> Any:
-        assert self._flush_queue, "Client.connect must be called first"
+        assert self._flush_send, "Client.connect must be called first"
         try:
-            future: asyncio.Future = asyncio.Future()
+            event = anyio.Event()
             if not self.is_connected:
-                future.set_result(None)
-                return future
+                event.set()
+                return event
 
             # kick the flusher!
-            await self._flush_queue.put(future)
+            await self._flush_send.send(event)
 
             if force_flush:
                 try:
-                    await asyncio.wait_for(future, self._flush_timeout)
-                except asyncio.TimeoutError:
+                    with anyio.fail_after(self._flush_timeout):
+                        await event.wait()
+                except TimeoutError:
                     # Report to the async callback that there was a timeout.
                     await self._error_cb(errors.FlushTimeoutError())
 
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             pass
 
     def _setup_server_pool(self, connect_url: Union[List[str]]) -> None:
@@ -1341,13 +1300,11 @@ class Client:
             except ValueError:
                 raise errors.Error("nats: invalid connect url option")
             # make sure protocols aren't mixed
-            if not (all(server.uri.scheme in ("nats", "tls")
-                        for server in self._server_pool)
-                    or all(server.uri.scheme in ("ws", "wss")
-                           for server in self._server_pool)):
-                raise errors.Error(
-                    "nats: mixing of websocket and non websocket URLs is not allowed"
-                )
+            if not (
+                all(server.uri.scheme in ("nats", "tls") for server in self._server_pool)
+                or all(server.uri.scheme in ("ws", "wss") for server in self._server_pool)
+            ):
+                raise errors.Error("nats: mixing of websocket and non websocket URLs is not allowed")
         else:
             raise errors.Error("nats: invalid connect url option")
 
@@ -1372,10 +1329,9 @@ class Client:
             # Not yet exceeded max_reconnect_attempts so can still use
             # this server in the future.
             self._server_pool.append(s)
-            if (s.last_attempt is not None and now
-                    < s.last_attempt + self.options["reconnect_time_wait"]):
+            if s.last_attempt is not None and now < s.last_attempt + self.options["reconnect_time_wait"]:
                 # Backoff connecting to server if we attempted recently.
-                await asyncio.sleep(self.options["reconnect_time_wait"])
+                await anyio.sleep(self.options["reconnect_time_wait"])
             try:
                 s.last_attempt = time.monotonic()
                 if not self._transport:
@@ -1436,6 +1392,7 @@ class Client:
         # FIXME: Some errors such as 'Invalid Subscription'
         # do not cause the server to close the connection.
         # For now we handle similar as other clients and close.
+        # Fire-and-forget close task
         asyncio.create_task(self._close(Client.CLOSED, do_cbs))
 
     async def _process_op_err(self, e: Exception) -> None:
@@ -1452,14 +1409,11 @@ class Client:
             self._status = Client.RECONNECTING
             self._ps.reset()
 
-            if (self._reconnection_task is not None
-                    and not self._reconnection_task.cancelled()):
+            if self._reconnection_task is not None and not self._reconnection_task.cancelled():
                 # Cancel the previous task in case it may still be running.
                 self._reconnection_task.cancel()
 
-            self._reconnection_task = asyncio.get_running_loop().create_task(
-                self._attempt_reconnect()
-            )
+            self._reconnection_task = asyncio.create_task(self._attempt_reconnect())
         else:
             self._process_disconnect()
             self._err = e
@@ -1467,16 +1421,13 @@ class Client:
 
     async def _attempt_reconnect(self) -> None:
         assert self._current_server, "Client.connect must be called first"
-        if self._reading_task is not None and not self._reading_task.cancelled(
-        ):
+        if self._reading_task is not None and not self._reading_task.cancelled():
             self._reading_task.cancel()
 
-        if (self._ping_interval_task is not None
-                and not self._ping_interval_task.cancelled()):
+        if self._ping_interval_task is not None and not self._ping_interval_task.cancelled():
             self._ping_interval_task.cancel()
 
-        if self._flusher_task is not None and not self._flusher_task.cancelled(
-        ):
+        if self._flusher_task is not None and not self._flusher_task.cancelled():
             self._flusher_task.cancel()
 
         if self._transport is not None:
@@ -1493,13 +1444,12 @@ class Client:
         if self.is_closed:
             return
 
-        if "dont_randomize" not in self.options or not self.options[
-                "dont_randomize"]:
+        if "dont_randomize" not in self.options or not self.options["dont_randomize"]:
             shuffle(self._server_pool)
 
-        # Create a future that the client can use to control waiting
+        # Create an event that the client can use to control waiting
         # on the reconnection attempts.
-        self._reconnection_task_future = asyncio.Future()
+        self._reconnection_event = anyio.Event()
         while True:
             try:
                 # Try to establish a TCP connection to a server in
@@ -1530,9 +1480,7 @@ class Client:
                         # auto unsubscribe the number of messages we have left
                         max_msgs = sub._max_msgs - sub._received
 
-                    sub_cmd = prot_command.sub_cmd(
-                        sub._subject, sub._queue, sid
-                    )
+                    sub_cmd = prot_command.sub_cmd(sub._subject, sub._queue, sid)
                     self._transport.write(sub_cmd)
 
                     if max_msgs > 0:
@@ -1559,18 +1507,17 @@ class Client:
                 self._err = e
                 await self.close()
                 break
-            except (OSError, errors.Error, asyncio.TimeoutError) as e:
+            except (OSError, errors.Error, TimeoutError) as e:
                 self._err = e
                 await self._error_cb(e)
                 self._status = Client.RECONNECTING
                 self._current_server.last_attempt = time.monotonic()
                 self._current_server.reconnects += 1
-            except asyncio.CancelledError:
+            except anyio.get_cancelled_exc_class():
                 break
 
-        if (self._reconnection_task_future is not None
-                and not self._reconnection_task_future.cancelled()):
-            self._reconnection_task_future.set_result(True)
+        if self._reconnection_event is not None and not self._reconnection_event.is_set():
+            self._reconnection_event.set()
 
     def _connect_command(self) -> bytes:
         """
@@ -1603,8 +1550,7 @@ class Client:
                     options["nkey"] = self._public_nkey
             # In case there is no password, then consider handle
             # sending a token instead.
-            elif (self.options["user"] is not None
-                  and self.options["password"] is not None):
+            elif self.options["user"] is not None and self.options["password"] is not None:
                 options["user"] = self.options["user"]
                 options["pass"] = self.options["password"]
             elif self.options["token"] is not None:
@@ -1636,13 +1582,12 @@ class Client:
         Process PONG sent by server.
         """
         if len(self._pongs) > 0:
-            future = self._pongs.pop(0)
-            future.set_result(True)
+            event = self._pongs.pop(0)
+            event.set()
             self._pongs_received += 1
             self._pings_outstanding = 0
 
-    def _is_control_message(self, data, header: Dict[str,
-                                                     str]) -> Optional[str]:
+    def _is_control_message(self, data, header: Dict[str, str]) -> Optional[str]:
         if len(data) > 0:
             return None
         status = header.get(nats.js.api.Header.STATUS)
@@ -1671,9 +1616,9 @@ class Client:
         #
         if raw_headers[0] == _SPC_BYTE_:
             # Special handling for status messages.
-            line = headers[len(NATS_HDR_LINE) + 1:]
+            line = headers[len(NATS_HDR_LINE) + 1 :]
             status = line[:STATUS_MSG_LEN]
-            desc = line[STATUS_MSG_LEN + 1:len(line) - _CRLF_LEN_ - _CRLF_LEN_]
+            desc = line[STATUS_MSG_LEN + 1 : len(line) - _CRLF_LEN_ - _CRLF_LEN_]
             stripped_status = status.strip().decode()
 
             # Process as status only when it is a valid integer.
@@ -1683,7 +1628,7 @@ class Client:
 
             # Move the raw_headers to end of line
             i = raw_headers.find(_CRLF_)
-            raw_headers = raw_headers[i + _CRLF_LEN_:]
+            raw_headers = raw_headers[i + _CRLF_LEN_ :]
 
             if len(desc) > 0:
                 # Heartbeat messages can have both headers and inline status,
@@ -1691,9 +1636,7 @@ class Client:
                 i = desc.find(_CRLF_)
                 if i > 0:
                     hdr[nats.js.api.Header.DESCRIPTION] = desc[:i].decode()
-                    parsed_hdr = self._hdr_parser.parsebytes(
-                        desc[i + _CRLF_LEN_:]
-                    )
+                    parsed_hdr = self._hdr_parser.parsebytes(desc[i + _CRLF_LEN_ :])
                     for k, v in parsed_hdr.items():
                         hdr[k] = v
                 else:
@@ -1708,16 +1651,12 @@ class Client:
         #
         # NATS/1.0\r\nfoo: bar\r\nhello: world
         #
-        raw_headers = headers[NATS_HDR_LINE_SIZE + _CRLF_LEN_:]
+        raw_headers = headers[NATS_HDR_LINE_SIZE + _CRLF_LEN_ :]
         try:
             if parse_email:
                 parsed_hdr = parse_email(raw_headers).headers
             else:
-                parsed_hdr = {
-                    k.strip(): v.strip()
-                    for k, v in self._hdr_parser.parsebytes(raw_headers
-                                                            ).items()
-                }
+                parsed_hdr = {k.strip(): v.strip() for k, v in self._hdr_parser.parsebytes(raw_headers).items()}
             if hdr:
                 hdr.update(parsed_hdr)
             else:
@@ -1811,10 +1750,18 @@ class Client:
         if not ctrl_msg:
             # Check if it is an old style request.
             if sub._future:
-                if sub._future.cancelled():
-                    # Already gave up, nothing to do.
-                    return
-                sub._future.set_result(msg)
+                # Handle both dict-style (new) and direct future (legacy)
+                if isinstance(sub._future, dict):
+                    if sub._future["event"].is_set():
+                        # Already gave up, nothing to do.
+                        return
+                    sub._future["msg"] = msg
+                    sub._future["event"].set()
+                else:
+                    # Legacy: treat as asyncio.Future (shouldn't happen in pure anyio)
+                    if not hasattr(sub._future, "cancelled") or not sub._future.cancelled():
+                        if hasattr(sub._future, "set_result"):
+                            sub._future.set_result(msg)
                 return
 
             # Let subscription wait_for_msgs coroutine process the messages,
@@ -1823,29 +1770,19 @@ class Client:
             try:
                 sub._pending_size += payload_size
                 # allow setting pending_bytes_limit to 0 to disable
-                if (sub._pending_bytes_limit > 0
-                        and sub._pending_size >= sub._pending_bytes_limit):
+                if sub._pending_bytes_limit > 0 and sub._pending_size >= sub._pending_bytes_limit:
                     # Subtract the bytes since the message will be thrown away
                     # so it would not be pending data.
                     sub._pending_size -= payload_size
 
                     await self._error_cb(
-                        errors.SlowConsumerError(
-                            subject=msg.subject,
-                            reply=msg.reply,
-                            sid=sid,
-                            sub=sub
-                        )
+                        errors.SlowConsumerError(subject=msg.subject, reply=msg.reply, sid=sid, sub=sub)
                     )
                     return
-                sub._pending_queue.put_nowait(msg)
-            except asyncio.QueueFull:
+                sub._pending_send.send_nowait(msg)
+            except anyio.WouldBlock:
                 sub._pending_size -= len(msg.data)
-                await self._error_cb(
-                    errors.SlowConsumerError(
-                        subject=msg.subject, reply=msg.reply, sid=sid, sub=sub
-                    )
-                )
+                await self._error_cb(errors.SlowConsumerError(subject=msg.subject, reply=msg.reply, sid=sid, sub=sub))
 
             # Store the ACK metadata from the message to
             # compare later on with the received heartbeat.
@@ -1895,9 +1832,7 @@ class Client:
         """
         self._status = Client.DISCONNECTED
 
-    async def _process_info(
-        self, info: Dict[str, Any], initial_connection: bool = False
-    ) -> None:
+    async def _process_info(self, info: Dict[str, Any], initial_connection: bool = False) -> None:
         """
         Process INFO lines sent by the server to reconfigure client
         with latest updates from cluster to enable server discovery.
@@ -1918,9 +1853,11 @@ class Client:
                     srv.discovered = True
 
                     # Check whether we should reuse the original hostname.
-                    if ("tls_required" in self._server_info
-                            and self._server_info["tls_required"]
-                            and self._host_is_ip(uri.hostname)):
+                    if (
+                        "tls_required" in self._server_info
+                        and self._server_info["tls_required"]
+                        and self._host_is_ip(uri.hostname)
+                    ):
                         srv.tls_name = self._current_server.uri.hostname
 
                     # Filter for any similar server in the server pool already.
@@ -1936,8 +1873,7 @@ class Client:
                 for srv in connect_urls:
                     self._server_pool.append(srv)
 
-                if (not initial_connection and connect_urls
-                        and self._discovered_server_cb):
+                if not initial_connection and connect_urls and self._discovered_server_cb:
                     await self._discovered_server_cb()
 
     def _host_is_ip(self, connect_url: Optional[str]) -> bool:
@@ -1978,14 +1914,11 @@ class Client:
             )
 
         connection_completed = self._transport.readline()
-        info_line = await asyncio.wait_for(
-            connection_completed, self.options["connect_timeout"]
-        )
+        with anyio.fail_after(self.options["connect_timeout"]):
+            info_line = await connection_completed
         if INFO_OP not in info_line:
             # FIXME: Handle PING/PONG arriving first as well.
-            raise errors.Error(
-                "nats: empty response from server when expecting INFO message"
-            )
+            raise errors.Error("nats: empty response from server when expecting INFO message")
 
         _, info = info_line.split(INFO_OP + _SPC_, 1)
 
@@ -2010,9 +1943,11 @@ class Client:
         if "client_id" in self._server_info:
             self._client_id = self._server_info["client_id"]
 
-        if ("tls_required" in self._server_info
-                and self._server_info["tls_required"]
-                and self._current_server.uri.scheme != "ws"):
+        if (
+            "tls_required" in self._server_info
+            and self._server_info["tls_required"]
+            and self._current_server.uri.scheme != "ws"
+        ):
             if not handshake_first:
                 await self._transport.drain()  # just in case something is left
 
@@ -2033,10 +1968,8 @@ class Client:
         self._transport.write(connect_cmd)
         await self._transport.drain()
         if self.options["verbose"]:
-            future = self._transport.readline()
-            next_op = await asyncio.wait_for(
-                future, self.options["connect_timeout"]
-            )
+            with anyio.fail_after(self.options["connect_timeout"]):
+                next_op = await self._transport.readline()
             if OK_OP in next_op:
                 # Do nothing
                 pass
@@ -2052,10 +1985,8 @@ class Client:
         self._transport.write(PING_PROTO)
         await self._transport.drain()
 
-        future = self._transport.readline()
-        next_op = await asyncio.wait_for(
-            future, self.options["connect_timeout"]
-        )
+        with anyio.fail_after(self.options["connect_timeout"]):
+            next_op = await self._transport.readline()
 
         if PONG_PROTO in next_op:
             self._status = Client.CONNECTED
@@ -2071,27 +2002,21 @@ class Client:
         if PONG_PROTO in next_op:
             self._status = Client.CONNECTED
 
-        self._reading_task = asyncio.get_running_loop().create_task(
-            self._read_loop()
-        )
         self._pongs = []
         self._pings_outstanding = 0
-        self._ping_interval_task = asyncio.get_running_loop().create_task(
-            self._ping_interval()
-        )
 
-        # Task for kicking the flusher queue
-        self._flusher_task = asyncio.get_running_loop().create_task(
-            self._flusher()
-        )
+        # Start background tasks for connection lifetime
+        # Using asyncio tasks as anyio's structured concurrency (task groups)
+        # would require significant architectural changes to connection lifecycle
+        self._reading_task = asyncio.create_task(self._read_loop())
+        self._ping_interval_task = asyncio.create_task(self._ping_interval())
+        self._flusher_task = asyncio.create_task(self._flusher())
 
-    async def _send_ping(
-        self, future: Optional[asyncio.Future] = None
-    ) -> None:
+    async def _send_ping(self, event: Optional[anyio.Event] = None) -> None:
         assert self._transport, "Client.connect must be called first"
-        if future is None:
-            future = asyncio.Future()
-        self._pongs.append(future)
+        if event is None:
+            event = anyio.Event()
+        self._pongs.append(event)
         self._transport.write(PING_PROTO)
         self._pending_data_size += len(PING_PROTO)
         await self._flush_pending()
@@ -2102,12 +2027,12 @@ class Client:
         and then flushes them to the socket.
         """
         assert self._transport, "Client.connect must be called first"
-        assert self._flush_queue, "Client.connect must be called first"
+        assert self._flush_receive, "Client.connect must be called first"
         while True:
             if not self.is_connected or self.is_connecting:
                 break
 
-            future: asyncio.Future = await self._flush_queue.get()
+            event: anyio.Event = await self._flush_receive.receive()
 
             try:
                 if self._pending_data_size > 0:
@@ -2119,27 +2044,26 @@ class Client:
                 await self._error_cb(e)
                 await self._process_op_err(e)
                 break
-            except (asyncio.CancelledError, RuntimeError, AttributeError):
+            except (anyio.get_cancelled_exc_class(), RuntimeError, AttributeError):
                 # RuntimeError in case the event loop is closed
                 break
             finally:
-                # future might have been cancelled.  See issue #624
-                if not future.done():
-                    future.set_result(None)
+                # event might have been already set.  See issue #624
+                if not event.is_set():
+                    event.set()
 
     async def _ping_interval(self) -> None:
         while True:
-            await asyncio.sleep(self.options["ping_interval"])
+            await anyio.sleep(self.options["ping_interval"])
             if not self.is_connected:
                 continue
             try:
                 self._pings_outstanding += 1
-                if self._pings_outstanding > self.options[
-                        "max_outstanding_pings"]:
+                if self._pings_outstanding > self.options["max_outstanding_pings"]:
                     await self._process_op_err(ErrStaleConnection())
                     return
                 await self._send_ping()
-            except (asyncio.CancelledError, RuntimeError, AttributeError):
+            except (anyio.get_cancelled_exc_class(), RuntimeError, AttributeError):
                 break
             # except asyncio.InvalidStateError:
             #     pass
@@ -2170,7 +2094,7 @@ class Client:
             except OSError as e:
                 await self._process_op_err(e)
                 break
-            except asyncio.CancelledError:
+            except anyio.get_cancelled_exc_class():
                 break
             except Exception as ex:
                 _logger.error("nats: encountered error", exc_info=ex)
@@ -2197,7 +2121,7 @@ class Client:
 
         ::
 
-            import asyncio
+            import anyio
             import nats
 
             async def main():
@@ -2211,7 +2135,7 @@ class Client:
                 await nc.close()
 
             if __name__ == '__main__':
-                asyncio.run(main())
+                anyio.run(main)
         """
         return nats.js.JetStreamContext(self, **opts)
 

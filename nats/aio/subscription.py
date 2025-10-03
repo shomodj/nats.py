@@ -17,15 +17,20 @@ from __future__ import annotations
 import asyncio
 from typing import (
     TYPE_CHECKING,
+    Any,
     AsyncIterator,
     Awaitable,
     Callable,
-    List,
+    Dict,
     Optional,
 )
 from uuid import uuid4
 
+import anyio
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
+
 from nats import errors
+
 # Default Pending Limits of Subscriptions
 from nats.aio.msg import Msg
 
@@ -66,7 +71,7 @@ class Subscription:
         subject: str = "",
         queue: str = "",
         cb: Optional[Callable[[Msg], Awaitable[None]]] = None,
-        future: Optional[asyncio.Future] = None,
+        future: Optional[Any] = None,  # Can be asyncio.Future or anyio.Event
         max_msgs: int = 0,
         pending_msgs_limit: int = DEFAULT_SUB_PENDING_MSGS_LIMIT,
         pending_bytes_limit: int = DEFAULT_SUB_PENDING_BYTES_LIMIT,
@@ -84,13 +89,16 @@ class Subscription:
         # Per subscription message processor.
         self._pending_msgs_limit = pending_msgs_limit
         self._pending_bytes_limit = pending_bytes_limit
-        self._pending_queue: asyncio.Queue[Msg] = asyncio.Queue(
-            maxsize=pending_msgs_limit
+        # Create anyio memory object streams for message queue
+        self._pending_send: MemoryObjectSendStream[Msg]
+        self._pending_receive: MemoryObjectReceiveStream[Msg]
+        self._pending_send, self._pending_receive = anyio.create_memory_object_stream(
+            max_buffer_size=pending_msgs_limit
         )
         # If no callback, then this is a sync subscription which will
         # require tracking the next_msg calls inflight for cancelling.
         if cb is None:
-            self._pending_next_msgs_calls = {}
+            self._pending_next_msgs_calls: Dict[str, anyio.CancelScope] = {}
         else:
             self._pending_next_msgs_calls = None
         self._pending_size = 0
@@ -131,9 +139,7 @@ class Subscription:
                 print('Received', msg)
         """
         if not self._message_iterator:
-            raise errors.Error(
-                "cannot iterate over messages with a non iteration subscription type"
-            )
+            raise errors.Error("cannot iterate over messages with a non iteration subscription type")
 
         return self._message_iterator
 
@@ -143,7 +149,7 @@ class Subscription:
         Number of delivered messages by the NATS Server that are being buffered
         in the pending queue.
         """
-        return self._pending_queue.qsize()
+        return self._pending_receive.statistics().current_buffer_used
 
     @property
     def pending_bytes(self) -> int:
@@ -173,36 +179,29 @@ class Subscription:
 
         """
 
-        async def timed_get() -> Msg:
-            return await asyncio.wait_for(self._pending_queue.get(), timeout)
-
         if self._conn.is_closed:
             raise errors.ConnectionClosedError
 
         if self._cb:
-            raise errors.Error(
-                "nats: next_msg cannot be used in async subscriptions"
-            )
+            raise errors.Error("nats: next_msg cannot be used in async subscriptions")
 
         task_name = str(uuid4())
+        cancel_scope = anyio.CancelScope()
         try:
-            future = asyncio.create_task(timed_get())
-            self._pending_next_msgs_calls[task_name] = future
-            msg = await future
-        except asyncio.TimeoutError:
+            self._pending_next_msgs_calls[task_name] = cancel_scope
+            with cancel_scope:
+                with anyio.fail_after(timeout):
+                    msg = await self._pending_receive.receive()
+        except TimeoutError:
             if self._conn.is_closed:
                 raise errors.ConnectionClosedError
             raise errors.TimeoutError
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             if self._conn.is_closed:
                 raise errors.ConnectionClosedError
             raise
         else:
             self._pending_size -= len(msg.data)
-            # For sync subscriptions we will consider a message
-            # to be done once it has been consumed by the client
-            # regardless of whether it has been processed.
-            self._pending_queue.task_done()
             return msg
         finally:
             self._pending_next_msgs_calls.pop(task_name, None)
@@ -212,16 +211,16 @@ class Subscription:
         Creates the resources for the subscription to start processing messages.
         """
         if self._cb:
-            if not asyncio.iscoroutinefunction(self._cb) and not (
-                    hasattr(self._cb, "func")
-                    and asyncio.iscoroutinefunction(self._cb.func)):
-                raise errors.Error(
-                    "nats: must use coroutine for subscriptions"
-                )
+            import inspect
 
-            self._wait_for_msgs_task = asyncio.get_running_loop().create_task(
-                self._wait_for_msgs(error_cb)
-            )
+            if not inspect.iscoroutinefunction(self._cb) and not (
+                hasattr(self._cb, "func") and inspect.iscoroutinefunction(self._cb.func)
+            ):
+                raise errors.Error("nats: must use coroutine for subscriptions")
+
+            # Create background task for message processing
+            # Using asyncio for task creation as anyio requires structured concurrency
+            self._wait_for_msgs_task = asyncio.create_task(self._wait_for_msgs(error_cb))
 
         elif self._future:
             # Used to handle the single response from a request.
@@ -250,10 +249,9 @@ class Subscription:
             # Roundtrip to ensure that the server has sent all messages.
             await self._conn.flush()
 
-            if self._pending_queue:
-                # Wait until no more messages are left,
-                # then cancel the subscription task.
-                await self._pending_queue.join()
+            # Wait until no more messages are left
+            while self._pending_receive.statistics().current_buffer_used > 0:
+                await anyio.sleep(0.01)
 
             # stop waiting for messages
             self._stop_processing()
@@ -261,7 +259,7 @@ class Subscription:
             # Subscription is done and won't be receiving further
             # messages so can throw it away now.
             self._conn._remove_sub(self._id)
-        except asyncio.CancelledError:
+        except anyio.get_cancelled_exc_class():
             raise
         finally:
             self._closed = True
@@ -284,8 +282,7 @@ class Subscription:
             raise errors.BadSubscriptionError
 
         self._max_msgs = limit
-        if limit == 0 or (self._received >= limit
-                          and self._pending_queue.empty()):
+        if limit == 0 or (self._received >= limit and self._pending_receive.statistics().current_buffer_used == 0):
             self._closed = True
             self._stop_processing()
             self._conn._remove_sub(self._id)
@@ -311,13 +308,13 @@ class Subscription:
         assert self._cb, "_wait_for_msgs can be called only from _start"
         while True:
             try:
-                msg = await self._pending_queue.get()
+                msg = await self._pending_receive.receive()
                 self._pending_size -= len(msg.data)
 
                 try:
                     # Invoke depending of type of handler.
                     await self._cb(msg)
-                except asyncio.CancelledError:
+                except anyio.get_cancelled_exc_class():
                     # In case the coroutine handler gets cancelled
                     # then stop task loop and return.
                     break
@@ -326,50 +323,79 @@ class Subscription:
                     # are async errors.
                     if error_cb:
                         await error_cb(e)
-                finally:
-                    # indicate the message finished processing so drain can continue.
-                    self._pending_queue.task_done()
 
                 # Apply auto unsubscribe checks after having processed last msg.
-                if (self._max_msgs > 0 and self._received >= self._max_msgs
-                        and self._pending_queue.empty):
+                if (
+                    self._max_msgs > 0
+                    and self._received >= self._max_msgs
+                    and self._pending_receive.statistics().current_buffer_used == 0
+                ):
                     self._stop_processing()
-            except asyncio.CancelledError:
+            except anyio.get_cancelled_exc_class():
+                break
+            except anyio.EndOfStream:
+                # Stream closed, exit gracefully
                 break
 
 
 class _SubscriptionMessageIterator:
-
     def __init__(self, sub: Subscription) -> None:
         self._sub: Subscription = sub
-        self._queue: asyncio.Queue[Msg] = sub._pending_queue
-        self._unsubscribed_future: asyncio.Future[bool] = asyncio.Future()
+        self._receive_stream: MemoryObjectReceiveStream[Msg] = sub._pending_receive
+        self._unsubscribed_event: anyio.Event = anyio.Event()
+        self._cancel_scope: Optional[anyio.CancelScope] = None
 
     def _cancel(self) -> None:
-        if not self._unsubscribed_future.done():
-            self._unsubscribed_future.set_result(True)
+        self._unsubscribed_event.set()
+        if self._cancel_scope:
+            self._cancel_scope.cancel()
 
     def __aiter__(self) -> _SubscriptionMessageIterator:
         return self
 
     async def __anext__(self) -> Msg:
-        get_task = asyncio.get_running_loop().create_task(self._queue.get())
-        tasks: List[asyncio.Future] = [get_task, self._unsubscribed_future]
-        finished, _ = await asyncio.wait(
-            tasks, return_when=asyncio.FIRST_COMPLETED
-        )
-        sub = self._sub
+        # Wait for either a message or unsubscribe event using anyio
+        try:
+            # Use anyio move_on_when for racing between two operations
+            with anyio.CancelScope() as cancel_scope:
+                self._cancel_scope = cancel_scope
 
-        if get_task in finished:
-            self._queue.task_done()
-            msg = get_task.result()
-            self._sub._pending_size -= len(msg.data)
+                async def wait_for_msg_or_unsub():
+                    # Race between receiving message and unsubscribe event
+                    async with anyio.create_task_group() as tg:
+                        msg_holder = {"msg": None, "done": False}
 
-            # Unblock the iterator in case it has already received enough messages.
-            if sub._max_msgs > 0 and sub._received >= sub._max_msgs:
-                self._cancel()
-            return msg
-        elif self._unsubscribed_future.done():
-            get_task.cancel()
+                        async def receive_msg():
+                            try:
+                                msg_holder["msg"] = await self._receive_stream.receive()
+                                msg_holder["done"] = True
+                                tg.cancel_scope.cancel()
+                            except anyio.EndOfStream:
+                                tg.cancel_scope.cancel()
+
+                        async def wait_unsub():
+                            await self._unsubscribed_event.wait()
+                            tg.cancel_scope.cancel()
+
+                        tg.start_soon(receive_msg)
+                        tg.start_soon(wait_unsub)
+
+                    return msg_holder
+
+                result = await wait_for_msg_or_unsub()
+
+                if result["done"] and result["msg"] is not None:
+                    msg = result["msg"]
+                    self._sub._pending_size -= len(msg.data)
+
+                    # Unblock the iterator in case it has already received enough messages.
+                    if self._sub._max_msgs > 0 and self._sub._received >= self._sub._max_msgs:
+                        self._cancel()
+                    return msg
+
+        except anyio.EndOfStream:
+            pass
+        except anyio.get_cancelled_exc_class():
+            pass
 
         raise StopAsyncIteration
